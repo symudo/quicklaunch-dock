@@ -81,17 +81,19 @@
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
       editingId: null,
+      renamingGroup: null,
       confirmDelete: false,
       search: '',
       pinned: false,
       filePicking: false,
       searchFocused: false,
-      regDraft: null, // { fileName, skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
+      regDraft: null, // { fileName, skippedKeys, targetGroup, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
       toast: ''
     };
 
     let toastTimer = null;
     let itemsHostRef = null;
+    let groupTabsHostRef = null;
     let layoutBtnRef = null;
     let searchInputRef = null;
     let hasSearchBarRendered = false;
@@ -214,9 +216,11 @@
             iconValue: p.iconValue || ''
           };
         });
+        const activeGrp = getEffectiveActiveGroup();
         state.regDraft = {
           fileName: file.name || 'protocols.reg',
           skippedKeys: parsed.skippedKeys || 0,
+          targetGroup: activeGrp && activeGrp !== store.UNGROUPED_GROUP_KEY ? activeGrp : '',
           entries
         };
         state.view = 'reg-import';
@@ -399,6 +403,7 @@
         backBtn.addEventListener('click', () => {
           state.view = 'list';
           state.editingId = null;
+          state.renamingGroup = null;
           state.confirmDelete = false;
           state.regDraft = null;
           render();
@@ -438,6 +443,7 @@
         settingsBtn.title = '设置与备份';
         settingsBtn.addEventListener('click', () => {
           state.view = 'settings';
+          state.renamingGroup = null;
           render();
         });
         actions.appendChild(settingsBtn);
@@ -458,18 +464,98 @@
       return header;
     }
 
+    function getEffectiveActiveGroup() {
+      const groups = Array.isArray(state.settings.groups) ? state.settings.groups : [];
+      if (groups.length === 0) return '';
+      const active = state.settings.activeGroup || '';
+      if (!active) return '';
+      if (active === store.UNGROUPED_GROUP_KEY) {
+        const hasGrouped = state.items.some((x) => Boolean(x.group));
+        const hasUngrouped = state.items.some((x) => !x.group);
+        return hasGrouped && hasUngrouped ? store.UNGROUPED_GROUP_KEY : '';
+      }
+      return groups.includes(active) ? active : '';
+    }
+
     function getFilteredItems() {
       const kw = state.search.trim().toLowerCase();
-      if (!kw) return state.items;
-      return state.items.filter(
-        (x) => x.name.toLowerCase().includes(kw) || x.url.toLowerCase().includes(kw)
-      );
+      if (kw) {
+        return state.items.filter(
+          (x) =>
+            x.name.toLowerCase().includes(kw) ||
+            x.url.toLowerCase().includes(kw) ||
+            (x.group && x.group.toLowerCase().includes(kw))
+        );
+      }
+      const activeGroup = getEffectiveActiveGroup();
+      if (!activeGroup) return state.items;
+      if (activeGroup === store.UNGROUPED_GROUP_KEY) {
+        return state.items.filter((x) => !x.group);
+      }
+      return state.items.filter((x) => x.group === activeGroup);
     }
 
     function clearStaleSearch() {
       if (state.search.trim() && getFilteredItems().length === 0) {
         state.search = '';
       }
+    }
+
+    function createGroupChipsSelector(initialValue, onChange) {
+      const wrap = el('div', 'ql-field');
+      const input = el('input', 'ql-input');
+      input.type = 'text';
+      input.maxLength = store.MAX_GROUP_NAME_LENGTH || 24;
+      input.placeholder = '留空为未分组，或输入新分组名';
+      input.value = initialValue || '';
+
+      const groups = Array.isArray(state.settings.groups) ? state.settings.groups : [];
+      const chipsWrap = el('div', 'ql-group-chips');
+
+      function syncChipStates(currentVal) {
+        const clean = store.normalizeGroupName(currentVal);
+        Array.from(chipsWrap.children).forEach((chip) => {
+          const val = chip.getAttribute('data-group-value') || '';
+          chip.classList.toggle('is-active', val === clean);
+        });
+      }
+
+      input.addEventListener('input', (e) => {
+        const v = e.target.value;
+        onChange(v);
+        syncChipStates(v);
+      });
+
+      wrap.appendChild(input);
+
+      if (groups.length > 0) {
+        const ungroupedChip = el('button', 'ql-group-chip', '未分组');
+        ungroupedChip.type = 'button';
+        ungroupedChip.setAttribute('data-group-value', '');
+        ungroupedChip.addEventListener('click', () => {
+          input.value = '';
+          onChange('');
+          syncChipStates('');
+        });
+        chipsWrap.appendChild(ungroupedChip);
+
+        groups.forEach((g) => {
+          const chip = el('button', 'ql-group-chip', g);
+          chip.type = 'button';
+          chip.setAttribute('data-group-value', g);
+          chip.addEventListener('click', () => {
+            input.value = g;
+            onChange(g);
+            syncChipStates(g);
+          });
+          chipsWrap.appendChild(chip);
+        });
+
+        syncChipStates(input.value);
+        wrap.appendChild(chipsWrap);
+      }
+
+      return { wrap, input };
     }
 
     function bindDragSort(node, itemId) {
@@ -512,6 +598,96 @@
         if (itemsHostRef) {
           itemsHostRef.querySelectorAll('.is-drag-over').forEach((n) => n.classList.remove('is-drag-over'));
         }
+        if (groupTabsHostRef) {
+          groupTabsHostRef.querySelectorAll('.is-drag-over').forEach((n) => n.classList.remove('is-drag-over'));
+        }
+      });
+    }
+
+    function renderGroupTabs(host) {
+      host.textContent = '';
+      const groups = Array.isArray(state.settings.groups) ? state.settings.groups : [];
+      if (groups.length === 0) {
+        host.classList.add('ql-hidden');
+        return;
+      }
+      host.classList.remove('ql-hidden');
+
+      const activeGroup = getEffectiveActiveGroup();
+      const hasGrouped = state.items.some((x) => Boolean(x.group));
+      const hasUngrouped = state.items.some((x) => !x.group);
+
+      const tabs = [{ key: '', label: '全部', acceptDrop: false }];
+      groups.forEach((g) => {
+        tabs.push({ key: g, label: g, acceptDrop: true, dropGroup: g });
+      });
+      if (hasGrouped && hasUngrouped) {
+        tabs.push({
+          key: store.UNGROUPED_GROUP_KEY,
+          label: '未分组',
+          acceptDrop: true,
+          dropGroup: ''
+        });
+      }
+
+      tabs.forEach((t) => {
+        const btn = el(
+          'button',
+          'ql-group-tab' + (activeGroup === t.key ? ' is-active' : ''),
+          t.label
+        );
+        btn.type = 'button';
+        btn.setAttribute('data-group-tab', t.key);
+        btn.title = t.acceptDrop ? `${t.label}（可将快捷方式拖到此处）` : t.label;
+        btn.addEventListener('click', () => {
+          if (state.search.trim()) {
+            state.search = '';
+            if (searchInputRef) searchInputRef.value = '';
+            notifyLock();
+          }
+          if (state.settings.activeGroup === t.key) {
+            if (itemsHostRef) renderItemsContainer(itemsHostRef);
+            return;
+          }
+          runSafe(async () => {
+            state.settings = await store.saveSettings({ activeGroup: t.key });
+            renderGroupTabs(host);
+            if (itemsHostRef) renderItemsContainer(itemsHostRef);
+          });
+        });
+
+        if (t.acceptDrop) {
+          btn.addEventListener('dragover', (e) => {
+            if (!draggedItemId || isFileDragEvent(e)) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            btn.classList.add('is-drag-over');
+          });
+          btn.addEventListener('dragleave', () => {
+            btn.classList.remove('is-drag-over');
+          });
+          btn.addEventListener('drop', (e) => {
+            if (!draggedItemId || isFileDragEvent(e)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            btn.classList.remove('is-drag-over');
+            const fromId = draggedItemId;
+            draggedItemId = null;
+            const targetItem = state.items.find((x) => x.id === fromId);
+            if (!targetItem || targetItem.group === t.dropGroup) {
+              return;
+            }
+            runSafe(async () => {
+              const res = await store.updateItem(fromId, { group: t.dropGroup });
+              state.items = res.items;
+              state.settings = res.settings;
+              showToast(t.dropGroup ? `已移至「${t.dropGroup}」` : '已移至「未分组」');
+              refreshListInPlace();
+            });
+          });
+        }
+
+        host.appendChild(btn);
       });
     }
 
@@ -552,6 +728,22 @@
         searchBar.appendChild(input);
         frag.appendChild(searchBar);
       }
+
+      const groupTabsHost = el('div', 'ql-group-tabs ql-hidden');
+      groupTabsHost.setAttribute('role', 'tablist');
+      groupTabsHost.addEventListener(
+        'wheel',
+        (e) => {
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && groupTabsHost.scrollWidth > groupTabsHost.clientWidth) {
+            e.preventDefault();
+            groupTabsHost.scrollLeft += e.deltaY;
+          }
+        },
+        { passive: false }
+      );
+      groupTabsHostRef = groupTabsHost;
+      renderGroupTabs(groupTabsHost);
+      frag.appendChild(groupTabsHost);
 
       const body = el('div', 'ql-body');
       const itemsHost = el('div');
@@ -612,28 +804,38 @@
       }
 
       const kw = state.search.trim().toLowerCase();
+      const activeGroup = getEffectiveActiveGroup();
+      const hasGroups = Array.isArray(state.settings.groups) && state.settings.groups.length > 0;
       const filtered = getFilteredItems();
-      const canDragSort = !kw && filtered.length > 1;
+      const canDragSort = !kw && (filtered.length > 1 || hasGroups);
 
       if (filtered.length === 0) {
         const empty = el('div', 'ql-empty');
-        empty.appendChild(el('div', 'ql-empty-desc', '没有匹配的快捷方式'));
+        empty.appendChild(
+          el('div', 'ql-empty-desc', kw ? '没有匹配的快捷方式' : '该分组下暂无快捷方式')
+        );
         host.appendChild(empty);
         return;
       }
 
       if (state.settings.layout === 'list') {
         const list = el('div', 'ql-list');
+        const showGroupLabel = Boolean(kw) || !activeGroup;
         filtered.forEach((item) => {
           const row = el('div', 'ql-row');
-          row.title = item.name + '\n' + item.url;
+          row.title = item.name + (item.group ? ` [${item.group}]` : '') + '\n' + item.url;
           row.addEventListener('click', () => handleLaunch(item));
           if (canDragSort) bindDragSort(row, item.id);
 
           row.appendChild(createAvatarNode(item, protocol));
 
           const info = el('div', 'ql-row-info');
-          info.appendChild(el('div', 'ql-row-name', item.name));
+          const head = el('div', 'ql-row-head');
+          head.appendChild(el('div', 'ql-row-name', item.name));
+          if (showGroupLabel && item.group) {
+            head.appendChild(el('span', 'ql-row-group', item.group));
+          }
+          info.appendChild(head);
           info.appendChild(el('div', 'ql-row-url', item.url));
           row.appendChild(info);
 
@@ -686,9 +888,17 @@
         ? state.items.find((x) => x.id === state.editingId)
         : null;
 
+      const activeGrp = getEffectiveActiveGroup();
+      const defaultGroup = existing
+        ? existing.group || ''
+        : activeGrp && activeGrp !== store.UNGROUPED_GROUP_KEY
+        ? activeGrp
+        : '';
+
       let formState = {
         name: existing ? existing.name : '',
         url: existing ? existing.url : '',
+        group: defaultGroup,
         iconType: existing ? existing.iconType : 'auto'
       };
 
@@ -773,6 +983,16 @@
       });
       updateUrlBadge();
       form.appendChild(urlField);
+
+      // 分组（放在名称和链接之后，保持表单前两个输入框顺序稳定）
+      const groupField = el('div', 'ql-field');
+      groupField.appendChild(el('label', 'ql-label', '所属分组（可选）'));
+      const groupSelector = createGroupChipsSelector(formState.group, (val) => {
+        formState.group = val;
+      });
+      groupSelector.input.setAttribute('data-role', 'group-input');
+      groupField.appendChild(groupSelector.wrap);
+      form.appendChild(groupField);
 
       // 图标类型
       const iconField = el('div', 'ql-field');
@@ -975,17 +1195,20 @@
           const payload = {
             name,
             url: urlCheck.url,
+            group: store.normalizeGroupName(formState.group),
             iconType: formState.iconType,
             iconValue: activeIconValue
           };
           if (existing) {
             const res = await store.updateItem(existing.id, payload);
             state.items = res.items;
+            if (res.settings) state.settings = res.settings;
             clearStaleSearch();
             showToast('已更新 ' + name);
           } else {
             const res = await store.addItem(payload);
             state.items = res.items;
+            if (res.settings) state.settings = res.settings;
             showToast('已添加 ' + name);
           }
           state.view = 'list';
@@ -1103,6 +1326,179 @@
         wrap.appendChild(resetRow);
       }
 
+      wrap.appendChild(el('div', 'ql-divider'));
+
+      // 分组管理
+      const groupManageField = el('div', 'ql-field');
+      groupManageField.appendChild(el('label', 'ql-label', '分组管理'));
+
+      const addGroupRow = el('div', 'ql-upload-row');
+      const addGroupInput = el('input', 'ql-input');
+      addGroupInput.type = 'text';
+      addGroupInput.maxLength = store.MAX_GROUP_NAME_LENGTH || 24;
+      addGroupInput.placeholder = '输入新分组名称...';
+      addGroupInput.setAttribute('data-role', 'new-group-input');
+
+      const submitNewGroup = () => {
+        const val = addGroupInput.value;
+        runSafe(async () => {
+          state.settings = await store.addGroup(val);
+          notifySettings();
+          showToast('已添加分组「' + store.normalizeGroupName(val) + '」');
+          render();
+        });
+      };
+
+      addGroupInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitNewGroup();
+        }
+      });
+
+      const addGroupBtn = el('button', 'ql-btn is-sm is-primary', '添加');
+      addGroupBtn.type = 'button';
+      addGroupBtn.addEventListener('click', submitNewGroup);
+
+      addGroupRow.appendChild(addGroupInput);
+      addGroupRow.appendChild(addGroupBtn);
+      groupManageField.appendChild(addGroupRow);
+
+      const groupList = Array.isArray(state.settings.groups) ? state.settings.groups : [];
+      if (groupList.length > 0) {
+        const groupCounts = {};
+        state.items.forEach((item) => {
+          if (item.group) {
+            groupCounts[item.group] = (groupCounts[item.group] || 0) + 1;
+          }
+        });
+
+        const listBox = el('div', 'ql-group-manage-list');
+        groupList.forEach((g, idx) => {
+          const row = el('div', 'ql-group-manage-row');
+          row.setAttribute('data-group-name', g);
+
+          if (state.renamingGroup === g) {
+            const renameInput = el('input', 'ql-input');
+            renameInput.type = 'text';
+            renameInput.maxLength = store.MAX_GROUP_NAME_LENGTH || 24;
+            renameInput.value = g;
+            renameInput.setAttribute('data-role', 'rename-group-input');
+
+            const commitRename = () => {
+              const nextName = renameInput.value;
+              runSafe(async () => {
+                const res = await store.renameGroup(g, nextName);
+                state.items = res.items;
+                state.settings = res.settings;
+                state.renamingGroup = null;
+                notifySettings();
+                showToast('已重命名分组');
+                render();
+              });
+            };
+
+            renameInput.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                state.renamingGroup = null;
+                render();
+              }
+            });
+
+            const saveRenameBtn = el('button', 'ql-btn is-sm is-primary', '保存');
+            saveRenameBtn.type = 'button';
+            saveRenameBtn.addEventListener('click', commitRename);
+
+            const cancelRenameBtn = el('button', 'ql-btn is-sm', '取消');
+            cancelRenameBtn.type = 'button';
+            cancelRenameBtn.addEventListener('click', () => {
+              state.renamingGroup = null;
+              render();
+            });
+
+            row.appendChild(renameInput);
+            row.appendChild(saveRenameBtn);
+            row.appendChild(cancelRenameBtn);
+            setTimeout(() => {
+              renameInput.focus();
+              renameInput.select();
+            }, 15);
+          } else {
+            const info = el('div', 'ql-group-manage-info');
+            info.appendChild(el('span', 'ql-group-manage-name', g));
+            info.appendChild(el('span', 'ql-tag-muted', String(groupCounts[g] || 0)));
+
+            const actions = el('div', 'ql-group-manage-actions');
+
+            const upBtn = el('button', 'ql-group-manage-btn', '↑');
+            upBtn.type = 'button';
+            upBtn.title = '上移分组';
+            upBtn.disabled = idx === 0;
+            upBtn.addEventListener('click', () => {
+              runSafe(async () => {
+                state.settings = await store.moveGroup(g, -1);
+                notifySettings();
+                render();
+              });
+            });
+
+            const downBtn = el('button', 'ql-group-manage-btn', '↓');
+            downBtn.type = 'button';
+            downBtn.title = '下移分组';
+            downBtn.disabled = idx === groupList.length - 1;
+            downBtn.addEventListener('click', () => {
+              runSafe(async () => {
+                state.settings = await store.moveGroup(g, 1);
+                notifySettings();
+                render();
+              });
+            });
+
+            const renameBtn = el('button', 'ql-group-manage-btn', '✎');
+            renameBtn.type = 'button';
+            renameBtn.title = '重命名分组';
+            renameBtn.addEventListener('click', () => {
+              state.renamingGroup = g;
+              render();
+            });
+
+            const delBtn = el('button', 'ql-group-manage-btn is-danger', '×');
+            delBtn.type = 'button';
+            delBtn.title = '删除分组（成员将移至未分组）';
+            delBtn.addEventListener('click', () => {
+              runSafe(async () => {
+                const res = await store.deleteGroup(g);
+                state.items = res.items;
+                state.settings = res.settings;
+                notifySettings();
+                showToast(`已删除分组「${g}」，快捷方式已移至未分组`);
+                render();
+              });
+            });
+
+            actions.appendChild(upBtn);
+            actions.appendChild(downBtn);
+            actions.appendChild(renameBtn);
+            actions.appendChild(delBtn);
+
+            row.appendChild(info);
+            row.appendChild(actions);
+          }
+
+          listBox.appendChild(row);
+        });
+        groupManageField.appendChild(listBox);
+        groupManageField.appendChild(
+          el('div', 'ql-group-manage-note', '删除分组不会删除快捷方式，原成员将自动变为未分组。')
+        );
+      }
+
+      wrap.appendChild(groupManageField);
       wrap.appendChild(el('div', 'ql-divider'));
 
       // 当前网站隐藏与黑名单管理
@@ -1285,6 +1681,16 @@
       summary.appendChild(toggleAllBtn);
       wrap.appendChild(summary);
 
+      // 导入目标分组
+      const regGroupField = el('div', 'ql-field');
+      regGroupField.appendChild(el('label', 'ql-label', '导入到分组（可选）'));
+      const regGroupSelector = createGroupChipsSelector(draft.targetGroup || '', (val) => {
+        draft.targetGroup = val;
+      });
+      regGroupSelector.input.setAttribute('data-role', 'reg-group-input');
+      regGroupField.appendChild(regGroupSelector.wrap);
+      wrap.appendChild(regGroupField);
+
       const listEl = el('div', 'ql-reg-list');
       let submitBtn = null;
 
@@ -1383,6 +1789,7 @@
           showToast('请至少勾选一个协议');
           return;
         }
+        const targetGroup = store.normalizeGroupName(draft.targetGroup || '');
         const chosen = [];
         for (const x of selectedEntries) {
           const urlCheck = protocol.validateUrl(x.url);
@@ -1393,16 +1800,25 @@
           chosen.push({
             name: (x.name || '').trim() || urlCheck.scheme,
             url: urlCheck.url,
+            group: targetGroup,
             iconType: x.iconType || 'auto',
             iconValue: x.iconValue || ''
           });
         }
         runSafe(async () => {
-          const res = await store.addItemsBatch(chosen);
+          const res = await store.addItemsBatch(
+            chosen,
+            targetGroup ? { activeGroup: targetGroup } : undefined
+          );
           state.items = res.items;
+          if (res.settings) state.settings = res.settings;
           state.regDraft = null;
           state.view = 'list';
-          showToast(`已从 .reg 导入 ${res.added.length} 个快捷方式`);
+          showToast(
+            targetGroup
+              ? `已导入 ${res.added.length} 个快捷方式到「${targetGroup}」`
+              : `已从 .reg 导入 ${res.added.length} 个快捷方式`
+          );
           render();
         });
       });
@@ -1422,6 +1838,7 @@
 
     function render() {
       itemsHostRef = null;
+      groupTabsHostRef = null;
       layoutBtnRef = null;
       panel.textContent = '';
       panel.appendChild(renderHeader());
@@ -1447,6 +1864,9 @@
         layoutBtnRef.textContent = state.settings.layout === 'grid' ? '☰' : '⊞';
         layoutBtnRef.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
       }
+      if (groupTabsHostRef) {
+        renderGroupTabs(groupTabsHostRef);
+      }
       renderItemsContainer(itemsHostRef);
     }
 
@@ -1454,6 +1874,7 @@
       if (state.view !== 'list') {
         state.view = 'list';
         state.editingId = null;
+        state.renamingGroup = null;
         state.confirmDelete = false;
         state.regDraft = null;
         render();

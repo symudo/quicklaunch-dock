@@ -4,6 +4,9 @@
   const STORAGE_KEY_ITEMS = 'qldock_items_v1';
   const STORAGE_KEY_SETTINGS = 'qldock_settings_v1';
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
+  const MAX_GROUP_NAME_LENGTH = 24;
+  const MAX_GROUPS = 50;
+  const UNGROUPED_GROUP_KEY = '__ungrouped__';
 
   const DEFAULT_SETTINGS = {
     side: 'right',        // 'right' | 'left'
@@ -12,7 +15,9 @@
     layout: 'grid',       // 'grid' | 'list'
     theme: 'auto',        // 'auto' | 'light' | 'dark'
     launchMode: 'direct', // 'direct': 原页静默直连（不开新页）; 'relay': 同源中转（自动返回原页）
-    hiddenHosts: []       // 在指定域名隐藏网页边缘拉手
+    hiddenHosts: [],      // 在指定域名隐藏网页边缘拉手
+    groups: [],           // 自定义分组名称有序列表
+    activeGroup: ''       // 当前激活分组（'' 表示全部，'__ungrouped__' 表示未分组）
   };
 
   const SAMPLE_ITEMS = [
@@ -50,6 +55,32 @@
     return 'ql_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
   }
 
+  function normalizeGroupName(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim().slice(0, MAX_GROUP_NAME_LENGTH).trim();
+    if (!trimmed || trimmed === UNGROUPED_GROUP_KEY) return '';
+    return trimmed;
+  }
+
+  function mergeGroups(existingGroups, candidateNames) {
+    const seen = new Set();
+    const out = [];
+    const append = (raw) => {
+      const clean = normalizeGroupName(raw);
+      if (clean && !seen.has(clean) && out.length < MAX_GROUPS) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    if (Array.isArray(existingGroups)) {
+      for (const g of existingGroups) append(g);
+    }
+    if (Array.isArray(candidateNames)) {
+      for (const g of candidateNames) append(g);
+    }
+    return out;
+  }
+
   function normalizeItem(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const protocol = getProtocolHelper();
@@ -81,7 +112,8 @@
       name: name.slice(0, 40),
       url: urlCheck.url,
       iconType,
-      iconValue
+      iconValue,
+      group: normalizeGroupName(raw.group)
     };
   }
 
@@ -105,6 +137,16 @@
         }
       }
     }
+    const groups = mergeGroups(src.groups, []);
+    let activeGroup = '';
+    if (src.activeGroup === UNGROUPED_GROUP_KEY) {
+      activeGroup = groups.length > 0 ? UNGROUPED_GROUP_KEY : '';
+    } else {
+      const cleanActive = normalizeGroupName(src.activeGroup);
+      if (cleanActive && groups.includes(cleanActive)) {
+        activeGroup = cleanActive;
+      }
+    }
     return {
       side: src.side === 'left' ? 'left' : 'right',
       topPercent,
@@ -112,7 +154,9 @@
       layout: src.layout === 'list' ? 'list' : 'grid',
       theme: src.theme === 'light' || src.theme === 'dark' ? src.theme : 'auto',
       launchMode: src.launchMode === 'relay' ? 'relay' : 'direct',
-      hiddenHosts
+      hiddenHosts,
+      groups,
+      activeGroup
     };
   }
 
@@ -216,39 +260,175 @@
       if (!item) {
         throw new Error('名称或链接格式无效');
       }
-      const { items } = await loadAll();
+      const { items, settings } = await loadAll();
       const next = items.concat([item]);
-      await writeItemsUnlocked(next);
-      return { item, items: next };
+      const nextGroups = item.group ? mergeGroups(settings.groups, [item.group]) : settings.groups;
+      const groupsChanged = nextGroups.length !== settings.groups.length;
+      const nextSettings = groupsChanged
+        ? normalizeSettings(Object.assign({}, settings, { groups: nextGroups }))
+        : settings;
+      const payload = { [STORAGE_KEY_ITEMS]: next };
+      if (groupsChanged) {
+        payload[STORAGE_KEY_SETTINGS] = nextSettings;
+      }
+      await storageSet(payload);
+      return { item, items: next, settings: nextSettings };
     });
   }
 
-  function addItemsBatch(rawItems) {
+  function addItemsBatch(rawItems, options) {
     return enqueueWrite(async () => {
+      const opts = options && typeof options === 'object' ? options : {};
       const normalized = (Array.isArray(rawItems) ? rawItems : [])
         .map((r) => normalizeItem(Object.assign({}, r, { id: createId() })))
         .filter(Boolean);
-      const { items } = await loadAll();
+      const { items, settings } = await loadAll();
       if (normalized.length === 0) {
-        return { added: [], items };
+        return { added: [], items, settings };
       }
       const next = items.concat(normalized);
-      await writeItemsUnlocked(next);
-      return { added: normalized, items: next };
+      const newGroupNames = normalized.map((x) => x.group).filter(Boolean);
+      const nextGroups = newGroupNames.length > 0 ? mergeGroups(settings.groups, newGroupNames) : settings.groups;
+      const groupsChanged = nextGroups.length !== settings.groups.length;
+      const requestedActive = typeof opts.activeGroup === 'string' ? normalizeGroupName(opts.activeGroup) : '';
+      const activeChanged = Boolean(requestedActive && nextGroups.includes(requestedActive) && settings.activeGroup !== requestedActive);
+      const settingsChanged = groupsChanged || activeChanged;
+      const nextSettings = settingsChanged
+        ? normalizeSettings(
+            Object.assign({}, settings, {
+              groups: nextGroups,
+              activeGroup: activeChanged ? requestedActive : settings.activeGroup
+            })
+          )
+        : settings;
+      const payload = { [STORAGE_KEY_ITEMS]: next };
+      if (settingsChanged) {
+        payload[STORAGE_KEY_SETTINGS] = nextSettings;
+      }
+      await storageSet(payload);
+      return { added: normalized, items: next, settings: nextSettings };
     });
   }
 
   function updateItem(id, patch) {
     return enqueueWrite(async () => {
-      const { items } = await loadAll();
+      const { items, settings } = await loadAll();
       const idx = items.findIndex((x) => x.id === id);
       if (idx === -1) throw new Error('未找到对应的快捷方式');
       const updated = normalizeItem(Object.assign({}, items[idx], patch, { id }));
       if (!updated) throw new Error('名称或链接格式无效');
       const next = items.slice();
       next[idx] = updated;
-      await writeItemsUnlocked(next);
-      return { item: updated, items: next };
+      const nextGroups = updated.group ? mergeGroups(settings.groups, [updated.group]) : settings.groups;
+      const groupsChanged = nextGroups.length !== settings.groups.length;
+      const nextSettings = groupsChanged
+        ? normalizeSettings(Object.assign({}, settings, { groups: nextGroups }))
+        : settings;
+      const payload = { [STORAGE_KEY_ITEMS]: next };
+      if (groupsChanged) {
+        payload[STORAGE_KEY_SETTINGS] = nextSettings;
+      }
+      await storageSet(payload);
+      return { item: updated, items: next, settings: nextSettings };
+    });
+  }
+
+  function addGroup(name) {
+    return enqueueWrite(async () => {
+      const clean = normalizeGroupName(name);
+      if (!clean) {
+        throw new Error('分组名称不能为空');
+      }
+      const { settings } = await loadAll();
+      if (settings.groups.includes(clean)) {
+        throw new Error('该分组名称已存在');
+      }
+      if (settings.groups.length >= MAX_GROUPS) {
+        throw new Error(`最多支持创建 ${MAX_GROUPS} 个分组`);
+      }
+      const nextSettings = normalizeSettings(
+        Object.assign({}, settings, { groups: settings.groups.concat([clean]) })
+      );
+      await storageSet({ [STORAGE_KEY_SETTINGS]: nextSettings });
+      return nextSettings;
+    });
+  }
+
+  function renameGroup(oldName, newName) {
+    return enqueueWrite(async () => {
+      const from = normalizeGroupName(oldName);
+      const to = normalizeGroupName(newName);
+      if (!from || !to) {
+        throw new Error('分组名称不能为空');
+      }
+      const { items, settings } = await loadAll();
+      const idx = settings.groups.indexOf(from);
+      if (idx === -1) {
+        throw new Error('未找到对应的分组');
+      }
+      if (from === to) {
+        return { items, settings };
+      }
+      if (settings.groups.includes(to)) {
+        throw new Error('目标分组名称已存在');
+      }
+      const nextGroups = settings.groups.slice();
+      nextGroups[idx] = to;
+      const nextActive = settings.activeGroup === from ? to : settings.activeGroup;
+      const nextSettings = normalizeSettings(
+        Object.assign({}, settings, { groups: nextGroups, activeGroup: nextActive })
+      );
+      const nextItems = items.map((item) =>
+        item.group === from ? Object.assign({}, item, { group: to }) : item
+      );
+      await storageSet({
+        [STORAGE_KEY_ITEMS]: nextItems,
+        [STORAGE_KEY_SETTINGS]: nextSettings
+      });
+      return { items: nextItems, settings: nextSettings };
+    });
+  }
+
+  function moveGroup(name, direction) {
+    return enqueueWrite(async () => {
+      const clean = normalizeGroupName(name);
+      const { settings } = await loadAll();
+      const idx = settings.groups.indexOf(clean);
+      if (idx === -1) return settings;
+      const targetIdx = idx + (direction < 0 ? -1 : 1);
+      if (targetIdx < 0 || targetIdx >= settings.groups.length) return settings;
+      const nextGroups = settings.groups.slice();
+      const [moved] = nextGroups.splice(idx, 1);
+      nextGroups.splice(targetIdx, 0, moved);
+      const nextSettings = normalizeSettings(Object.assign({}, settings, { groups: nextGroups }));
+      await storageSet({ [STORAGE_KEY_SETTINGS]: nextSettings });
+      return nextSettings;
+    });
+  }
+
+  function deleteGroup(name) {
+    return enqueueWrite(async () => {
+      const clean = normalizeGroupName(name);
+      const { items, settings } = await loadAll();
+      if (!clean) {
+        return { items, settings };
+      }
+      const nextGroups = settings.groups.filter((g) => g !== clean);
+      const nextActive =
+        settings.activeGroup === clean || (settings.activeGroup === UNGROUPED_GROUP_KEY && nextGroups.length === 0)
+          ? ''
+          : settings.activeGroup;
+      const nextSettings = normalizeSettings(
+        Object.assign({}, settings, { groups: nextGroups, activeGroup: nextActive })
+      );
+      const nextItems = items.map((item) =>
+        item.group === clean ? Object.assign({}, item, { group: '' }) : item
+      );
+      await storageSet({
+        [STORAGE_KEY_ITEMS]: nextItems,
+        [STORAGE_KEY_SETTINGS]: nextSettings
+      });
+      return { items: nextItems, settings: nextSettings };
     });
   }
 
@@ -380,7 +560,12 @@
         seenIds.add(item.id);
         return item;
       });
-    const settings = parsed.settings ? normalizeSettings(parsed.settings) : null;
+    const itemGroups = items.map((x) => x.group).filter(Boolean);
+    let settings = null;
+    if (parsed.settings && typeof parsed.settings === 'object') {
+      const mergedGroups = mergeGroups(parsed.settings.groups, itemGroups);
+      settings = normalizeSettings(Object.assign({}, parsed.settings, { groups: mergedGroups }));
+    }
     return { items, settings };
   }
 
@@ -390,6 +575,17 @@
       const payload = { [STORAGE_KEY_ITEMS]: items };
       if (settings) {
         payload[STORAGE_KEY_SETTINGS] = settings;
+      } else {
+        const itemGroups = items.map((x) => x.group).filter(Boolean);
+        if (itemGroups.length > 0) {
+          const current = (await loadAll()).settings;
+          const mergedGroups = mergeGroups(current.groups, itemGroups);
+          if (mergedGroups.length !== current.groups.length) {
+            payload[STORAGE_KEY_SETTINGS] = normalizeSettings(
+              Object.assign({}, current, { groups: mergedGroups })
+            );
+          }
+        }
       }
       await storageSet(payload);
       return loadAll();
@@ -448,8 +644,12 @@
     STORAGE_KEY_ITEMS,
     STORAGE_KEY_SETTINGS,
     STORAGE_KEY_KNOWN_SCHEMES,
+    MAX_GROUP_NAME_LENGTH,
+    MAX_GROUPS,
+    UNGROUPED_GROUP_KEY,
     DEFAULT_SETTINGS,
     SAMPLE_ITEMS,
+    normalizeGroupName,
     normalizeItem,
     normalizeSettings,
     isHostHidden,
@@ -466,6 +666,10 @@
     removeItem,
     moveItem,
     reorderItems,
+    addGroup,
+    renameGroup,
+    moveGroup,
+    deleteGroup,
     addSampleItems,
     buildExportPayload,
     parseImportPayload,

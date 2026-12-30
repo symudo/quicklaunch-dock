@@ -512,3 +512,138 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
 });
+
+test('store 分组：normalizeItem、normalizeSettings、原子重命名/排序/删除与版本 1 JSON 兼容', async () => {
+  // 1. normalizeItem 对 group 的默认、去空白、24 字符截断与保留字处理
+  const itemNoGroup = store.normalizeItem({ name: 'VS Code', url: 'vscode://' });
+  assert.equal(itemNoGroup.group, '');
+
+  const itemTrimmed = store.normalizeItem({ name: 'VS Code', url: 'vscode://', group: '  Dev Tools  ' });
+  assert.equal(itemTrimmed.group, 'Dev Tools');
+
+  const longGroup = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ12345';
+  const itemTruncated = store.normalizeItem({ name: 'VS Code', url: 'vscode://', group: `  ${longGroup}  ` });
+  assert.equal(itemTruncated.group.length, 24);
+  assert.equal(itemTruncated.group, longGroup.slice(0, 24));
+
+  const itemReserved = store.normalizeItem({ name: 'VS Code', url: 'vscode://', group: store.UNGROUPED_GROUP_KEY });
+  assert.equal(itemReserved.group, '');
+
+  // 2. normalizeSettings 对 groups 去重保序及 activeGroup 校验
+  const sDefault = store.normalizeSettings({});
+  assert.deepEqual(sDefault.groups, []);
+  assert.equal(sDefault.activeGroup, '');
+
+  const sNorm = store.normalizeSettings({
+    groups: ['  Dev  ', '', 'Work', 'Dev', 'Games', store.UNGROUPED_GROUP_KEY, longGroup],
+    activeGroup: 'Work'
+  });
+  assert.deepEqual(sNorm.groups, ['Dev', 'Work', 'Games', longGroup.slice(0, 24)]);
+  assert.equal(sNorm.activeGroup, 'Work');
+
+  const sInvalidActive = store.normalizeSettings({
+    groups: ['Dev'],
+    activeGroup: 'NonExistent'
+  });
+  assert.equal(sInvalidActive.activeGroup, '');
+
+  const sUngroupedActive = store.normalizeSettings({
+    groups: ['Dev'],
+    activeGroup: store.UNGROUPED_GROUP_KEY
+  });
+  assert.equal(sUngroupedActive.activeGroup, store.UNGROUPED_GROUP_KEY);
+
+  // 3. 存储集成：addItem / updateItem / addItemsBatch 自动注册分组
+  const { mockChrome } = createMockChrome();
+  globalThis.chrome = mockChrome;
+
+  // 模拟旧版 v1 存储（无 group / groups 字段）
+  mockChrome.storage.local.set({
+    [store.STORAGE_KEY_ITEMS]: [{ id: 'legacy_1', name: 'Legacy App', url: 'obsidian://', iconType: 'auto', iconValue: '' }],
+    [store.STORAGE_KEY_SETTINGS]: { side: 'right', topPercent: 42, hoverOpen: true, layout: 'grid', theme: 'auto' }
+  });
+  const legacyLoaded = await store.loadAll();
+  assert.equal(legacyLoaded.items.length, 1);
+  assert.equal(legacyLoaded.items[0].group, '');
+  assert.deepEqual(legacyLoaded.settings.groups, []);
+  assert.equal(legacyLoaded.settings.activeGroup, '');
+
+  // 新增带分组项 -> 自动加入 settings.groups
+  const addedDev = await store.addItem({ name: 'VS Code', url: 'vscode://', group: 'Dev' });
+  assert.equal(addedDev.item.group, 'Dev');
+  assert.deepEqual(addedDev.settings.groups, ['Dev']);
+
+  // 批量导入带目标分组 -> 单次写入并注册新分组
+  let setCallCount = 0;
+  const origSet = mockChrome.storage.local.set;
+  mockChrome.storage.local.set = (payload, cb) => {
+    setCallCount += 1;
+    return origSet(payload, cb);
+  };
+  const batchRes = await store.addItemsBatch(
+    [
+      { name: 'Steam', url: 'steam://open/main', group: 'Games' },
+      { name: 'Epic', url: 'com.epicgames.launcher://', group: 'Games' }
+    ],
+    { activeGroup: 'Games' }
+  );
+  mockChrome.storage.local.set = origSet;
+  assert.equal(setCallCount, 1, 'addItemsBatch 应在单次存储写入中完成批量添加与分组注册');
+  assert.equal(batchRes.added.length, 2);
+  assert.equal(batchRes.added[0].group, 'Games');
+  assert.equal(batchRes.added[1].group, 'Games');
+  assert.deepEqual(batchRes.settings.groups, ['Dev', 'Games']);
+  assert.equal(batchRes.settings.activeGroup, 'Games');
+
+  // addGroup / moveGroup
+  const afterAddGrp = await store.addGroup('Work');
+  assert.deepEqual(afterAddGrp.groups, ['Dev', 'Games', 'Work']);
+  await assert.rejects(() => store.addGroup('Work'), /已存在/);
+  await assert.rejects(() => store.addGroup('   '), /不能为空/);
+
+  const afterMoveGrp = await store.moveGroup('Work', -1);
+  assert.deepEqual(afterMoveGrp.groups, ['Dev', 'Work', 'Games']);
+
+  // renameGroup：原子更新分组列表、activeGroup 以及所有成员快捷方式
+  const renamed = await store.renameGroup('Games', 'Gaming');
+  assert.deepEqual(renamed.settings.groups, ['Dev', 'Work', 'Gaming']);
+  assert.equal(renamed.settings.activeGroup, 'Gaming');
+  const gamingItems = renamed.items.filter((x) => x.group === 'Gaming');
+  assert.equal(gamingItems.length, 2);
+  assert.equal(renamed.items.some((x) => x.group === 'Games'), false);
+  await assert.rejects(() => store.renameGroup('Gaming', 'Dev'), /已存在/);
+
+  // deleteGroup：删除分组不删除任何快捷方式，成员全部变为未分组，activeGroup 重置为 ''
+  const itemCountBeforeDelete = renamed.items.length;
+  const deleted = await store.deleteGroup('Gaming');
+  assert.equal(deleted.items.length, itemCountBeforeDelete);
+  assert.deepEqual(deleted.settings.groups, ['Dev', 'Work']);
+  assert.equal(deleted.settings.activeGroup, '');
+  assert.equal(deleted.items.filter((x) => x.group === 'Gaming').length, 0);
+  assert.equal(deleted.items.filter((x) => x.group === '').length, 3); // legacy_1 + 2 ex-Gaming items
+
+  // JSON 导出与导入往返（保留 group 与 settings.groups）
+  const exported = store.buildExportPayload(deleted.items, deleted.settings);
+  assert.deepEqual(exported.settings.groups, ['Dev', 'Work']);
+  assert.equal(exported.items.find((x) => x.name === 'VS Code').group, 'Dev');
+
+  const roundTrip = store.parseImportPayload(JSON.stringify(exported));
+  assert.deepEqual(roundTrip.settings.groups, ['Dev', 'Work']);
+  assert.equal(roundTrip.items.find((x) => x.name === 'VS Code').group, 'Dev');
+
+  // 向后兼容：导入不含 group 和 settings.groups 的旧版 v1 备份
+  const v1Backup = JSON.stringify({
+    app: 'QuickLaunch Dock',
+    version: 1,
+    settings: { side: 'left', topPercent: 30, hoverOpen: false, layout: 'list', theme: 'dark' },
+    items: [
+      { id: 'v1_a', name: 'Obsidian', url: 'obsidian://', iconType: 'emoji', iconValue: '📝' }
+    ]
+  });
+  const importedV1 = await store.importFromJson(v1Backup);
+  assert.equal(importedV1.items.length, 1);
+  assert.equal(importedV1.items[0].group, '');
+  assert.deepEqual(importedV1.settings.groups, []);
+  assert.equal(importedV1.settings.activeGroup, '');
+  assert.equal(importedV1.settings.layout, 'list');
+});
