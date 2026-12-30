@@ -1492,10 +1492,20 @@
     }
 
     const unsubscribe = store.onChange((data) => {
-      state.items = data.items;
-      state.settings = data.settings;
-      notifySettings();
-      if (state.view === 'list') {
+      if (!data || typeof data !== 'object') return;
+      const itemsChanged = Object.prototype.hasOwnProperty.call(data, 'items');
+      const settingsChanged = Object.prototype.hasOwnProperty.call(data, 'settings');
+      const prevLayout = state.settings && state.settings.layout;
+
+      if (itemsChanged) {
+        state.items = data.items;
+      }
+      if (settingsChanged) {
+        state.settings = data.settings;
+        notifySettings();
+      }
+      const layoutChanged = settingsChanged && state.settings.layout !== prevLayout;
+      if (state.view === 'list' && (itemsChanged || layoutChanged)) {
         refreshListInPlace();
       }
     });

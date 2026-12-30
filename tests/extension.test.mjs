@@ -512,3 +512,356 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
 });
+
+test('store 作用域读取与 onChange 增量同步：设置写入不读取/规范化 items，变更监听零额外读取', async () => {
+  const { mockChrome } = createMockChrome();
+  const getCalls = [];
+  const origGet = mockChrome.storage.local.get.bind(mockChrome.storage.local);
+  mockChrome.storage.local.get = (keys, cb) => {
+    getCalls.push(Array.isArray(keys) ? keys.slice() : [keys]);
+    return origGet(keys, cb);
+  };
+  globalThis.chrome = mockChrome;
+
+  let validateUrlCalls = 0;
+  const origValidateUrl = protocol.validateUrl;
+  protocol.validateUrl = (...args) => {
+    validateUrlCalls += 1;
+    return origValidateUrl(...args);
+  };
+
+  try {
+    // 预置 5 个快捷方式
+    await store.addItemsBatch([
+      { name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' },
+      { name: 'Obsidian', url: 'obsidian://', iconType: 'emoji', iconValue: '📝' },
+      { name: 'Steam', url: 'steam://open/main', iconType: 'emoji', iconValue: '🎮' },
+      { name: 'GitHub', url: 'https://github.com', iconType: 'auto' },
+      { name: 'Mail', url: 'mailto:dev@example.com', iconType: 'auto' }
+    ]);
+
+    // 模拟 20 个已打开标签页订阅 onChange
+    const receivedByTab = [];
+    const unsubs = Array.from({ length: 20 }, (_, idx) =>
+      store.onChange((delta) => {
+        receivedByTab.push({ idx, delta });
+      })
+    );
+
+    // 1. saveSettings 仅读取 qldock_settings_v1（共 1 次 get），0 次 normalizeItem，20 个监听器 0 次额外 get
+    getCalls.length = 0;
+    validateUrlCalls = 0;
+    receivedByTab.length = 0;
+
+    await store.saveSettings({ topPercent: 55 });
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_SETTINGS]]);
+    assert.equal(validateUrlCalls, 0);
+    assert.equal(receivedByTab.length, 20);
+    for (const entry of receivedByTab) {
+      assert.equal(Object.prototype.hasOwnProperty.call(entry.delta, 'items'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(entry.delta, 'settings'), true);
+      assert.equal(entry.delta.settings.topPercent, 55);
+    }
+
+    // 2. toggleHiddenHost 仅读取 qldock_settings_v1，0 次 normalizeItem
+    getCalls.length = 0;
+    validateUrlCalls = 0;
+    receivedByTab.length = 0;
+
+    await store.toggleHiddenHost('example.com', true);
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_SETTINGS]]);
+    assert.equal(validateUrlCalls, 0);
+    assert.equal(receivedByTab.length, 20);
+    assert.equal(receivedByTab[0].delta.settings.hiddenHosts.includes('example.com'), true);
+
+    // 取消 19 个标签页监听，保留 1 个监听验证 items mutator 行为
+    for (let i = 1; i < unsubs.length; i++) unsubs[i]();
+
+    // 3. addItem 仅读取 qldock_items_v1，监听器 0 次 get，且不二次规范化已规范化数组
+    getCalls.length = 0;
+    receivedByTab.length = 0;
+    const added = await store.addItem({ name: 'Notion', url: 'notion://', iconType: 'auto' });
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS]]);
+    assert.equal(receivedByTab.length, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(receivedByTab[0].delta, 'items'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(receivedByTab[0].delta, 'settings'), false);
+    assert.equal(receivedByTab[0].delta.items.length, 6);
+
+    // 4. updateItem / moveItem / reorderItems / removeItem 均仅读取 qldock_items_v1
+    const firstId = added.items[0].id;
+    const secondId = added.items[1].id;
+
+    getCalls.length = 0;
+    await store.updateItem(added.item.id, { name: 'Notion App' });
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS]]);
+
+    getCalls.length = 0;
+    await store.moveItem(secondId, -1);
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS]]);
+
+    getCalls.length = 0;
+    await store.reorderItems(firstId, secondId);
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS]]);
+
+    // 取消最后一个监听器以精确检验写入阶段不做二次 normalizeItem
+    unsubs[0]();
+    getCalls.length = 0;
+    validateUrlCalls = 0;
+    await store.removeItem(added.item.id);
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS]]);
+    // 仅有 loadItems() 对现有 6 项规范化 1 次，不会在写入时再跑 5 次
+    assert.equal(validateUrlCalls, 6);
+
+    // 5. importFromJson：带 settings 时 0 次 get；不带 settings 时仅读 qldock_settings_v1
+    getCalls.length = 0;
+    const withSettings = await store.importFromJson(
+      JSON.stringify({
+        settings: { side: 'left', layout: 'list', theme: 'dark' },
+        items: [{ name: 'VS Code', url: 'vscode://', iconType: 'auto' }]
+      })
+    );
+    assert.deepEqual(getCalls, []);
+    assert.equal(withSettings.items.length, 1);
+    assert.equal(withSettings.settings.side, 'left');
+
+    getCalls.length = 0;
+    const withoutSettings = await store.importFromJson(
+      JSON.stringify({
+        items: [{ name: 'Obsidian', url: 'obsidian://', iconType: 'auto' }]
+      })
+    );
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_SETTINGS]]);
+    assert.equal(withoutSettings.items.length, 1);
+    assert.equal(withoutSettings.settings.side, 'left');
+  } finally {
+    protocol.validateUrl = origValidateUrl;
+  }
+});
+
+function createMockDom() {
+  class MockClassList {
+    constructor(node) {
+      this.node = node;
+    }
+    _list() {
+      return (this.node.className || '').split(/\s+/).filter(Boolean);
+    }
+    add(...cls) {
+      const set = new Set(this._list());
+      for (const c of cls) if (c) set.add(c);
+      this.node.className = Array.from(set).join(' ');
+    }
+    remove(...cls) {
+      const set = new Set(this._list());
+      for (const c of cls) set.delete(c);
+      this.node.className = Array.from(set).join(' ');
+    }
+    toggle(c, force) {
+      const set = new Set(this._list());
+      const next = force === undefined ? !set.has(c) : Boolean(force);
+      if (next) set.add(c);
+      else set.delete(c);
+      this.node.className = Array.from(set).join(' ');
+      return next;
+    }
+    contains(c) {
+      return this._list().includes(c);
+    }
+  }
+
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'DIV').toUpperCase();
+      this.className = '';
+      this.classList = new MockClassList(this);
+      this.style = {};
+      this.attributes = {};
+      this.children = [];
+      this.parentNode = null;
+      this.listeners = new Map();
+      this._textContent = '';
+      this.textContentClearCount = 0;
+    }
+    get textContent() {
+      return this._textContent;
+    }
+    set textContent(val) {
+      this._textContent = val === undefined || val === null ? '' : String(val);
+      if (this._textContent === '') {
+        this.textContentClearCount += 1;
+        this.children.length = 0;
+      }
+    }
+    appendChild(child) {
+      if (child && child.isFragment) {
+        for (const c of child.children) {
+          c.parentNode = this;
+          this.children.push(c);
+        }
+        child.children.length = 0;
+        return child;
+      }
+      if (child) {
+        child.parentNode = this;
+        this.children.push(child);
+      }
+      return child;
+    }
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      }
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+    focus() {}
+    querySelectorAll() {
+      return [];
+    }
+  }
+
+  function findByClass(root, cls) {
+    if (!root) return null;
+    if (root.classList && root.classList.contains(cls)) return root;
+    for (const c of root.children || []) {
+      const found = findByClass(c, cls);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const document = {
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    createDocumentFragment() {
+      return {
+        isFragment: true,
+        children: [],
+        appendChild(child) {
+          this.children.push(child);
+          return child;
+        }
+      };
+    }
+  };
+
+  const window = {
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  return { document, window, container: new MockElement('div'), findByClass };
+}
+
+test('panel.js mountPanel 选择性刷新：非 layout 设置变更不重建列表 DOM，layout 与 items 变更按需刷新', async () => {
+  const { mockChrome } = createMockChrome();
+  globalThis.chrome = mockChrome;
+
+  // 预置快捷方式
+  await store.addItemsBatch([
+    { name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' },
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'emoji', iconValue: '📝' }
+  ]);
+
+  const { document, window, container, findByClass } = createMockDom();
+  const panelCode = fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8');
+  const sandbox = {
+    QLDock: { store, protocol, regParser },
+    document,
+    window,
+    chrome: mockChrome,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Promise,
+    Error,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Math,
+    JSON,
+    encodeURIComponent
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(panelCode, sandbox, { filename: 'shared/panel.js' });
+
+  const settingsNotifications = [];
+  const mounted = sandbox.QLDock.mountPanel(container, {
+    mode: 'dock',
+    onSettingsChange(s) {
+      settingsNotifications.push(s);
+    }
+  });
+
+  // 等待 init() 异步 loadAll 完成渲染
+  await new Promise((r) => setTimeout(r, 10));
+
+  const body = findByClass(container, 'ql-body');
+  assert.ok(body, '应渲染 ql-body');
+  const itemsHost = body.children[0];
+  assert.ok(itemsHost, '应存在 itemsHost 容器');
+  const header = findByClass(container, 'ql-header');
+  const layoutBtn = findByClass(header, 'ql-icon-btn');
+  assert.equal(layoutBtn.textContent, '☰');
+
+  const initialGridNode = itemsHost.children[0];
+  assert.ok(initialGridNode.classList.contains('ql-grid'));
+
+  // 重置计数
+  itemsHost.textContentClearCount = 0;
+  settingsNotifications.length = 0;
+
+  // 1. 非 layout 设置变更（topPercent / theme / side / hoverOpen / launchMode / hiddenHosts）
+  // 应触发 notifySettings，但 0 次重建列表 DOM
+  await store.saveSettings({ topPercent: 55 });
+  await store.saveSettings({ theme: 'dark' });
+  await store.saveSettings({ side: 'left' });
+  await store.saveSettings({ hoverOpen: false });
+  await store.saveSettings({ launchMode: 'relay' });
+  await store.toggleHiddenHost('example.com', true);
+
+  assert.equal(settingsNotifications.length, 6);
+  assert.equal(itemsHost.textContentClearCount, 0);
+  assert.equal(itemsHost.children[0], initialGridNode, '列表 DOM 节点应保持原样未被销毁重建');
+  assert.equal(mounted.getSettings().topPercent, 55);
+  assert.equal(mounted.getSettings().theme, 'dark');
+  assert.equal(mounted.getSettings().hiddenHosts.includes('example.com'), true);
+
+  // 2. 切换 layout: grid -> list 应触发 notifySettings、更新按钮并重建列表容器
+  await store.saveSettings({ layout: 'list' });
+  assert.equal(settingsNotifications.length, 7);
+  assert.equal(itemsHost.textContentClearCount, 1);
+  assert.equal(layoutBtn.textContent, '⊞');
+  assert.ok(itemsHost.children[0].classList.contains('ql-list'));
+
+  // 3. 切换 layout: list -> grid 应再次更新按钮并重建列表容器
+  await store.saveSettings({ layout: 'grid' });
+  assert.equal(settingsNotifications.length, 8);
+  assert.equal(itemsHost.textContentClearCount, 2);
+  assert.equal(layoutBtn.textContent, '☰');
+  assert.ok(itemsHost.children[0].classList.contains('ql-grid'));
+
+  // 4. items 变更应重建列表容器，且不重复调用 notifySettings
+  await store.addItem({ name: 'Steam', url: 'steam://open/main', iconType: 'emoji', iconValue: '🎮' });
+  assert.equal(settingsNotifications.length, 8);
+  assert.equal(itemsHost.textContentClearCount, 3);
+  assert.equal(itemsHost.children[0].children.length, 3);
+
+  mounted.destroy();
+});
