@@ -1,47 +1,10 @@
 'use strict';
 
-const STORAGE_KEY_ITEMS = 'qldock_items_v1';
-const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
-
-const BLOCKED_SCHEMES = new Set([
-  'javascript',
-  'vbscript',
-  'data',
-  'blob',
-  'about',
-  'chrome',
-  'edge',
-  'file',
-  'moz-extension',
-  'chrome-extension'
-]);
-
-function classifyUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') return { valid: false, error: '无效链接' };
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /[\r\n\u0000-\u001f]/.test(trimmed)) {
-    return { valid: false, error: '链接包含非法字符' };
-  }
-  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(trimmed);
-  if (!match || !match[2]) {
-    return { valid: false, error: '链接缺少有效协议头' };
-  }
-  const scheme = match[1].toLowerCase();
-  if (BLOCKED_SCHEMES.has(scheme)) {
-    return { valid: false, error: `不允许打开 ${scheme}: 协议` };
-  }
-  if (scheme === 'http' || scheme === 'https') {
-    try {
-      const parsed = new URL(trimmed);
-      if (!parsed.hostname) {
-        return { valid: false, error: '网页链接缺少域名' };
-      }
-    } catch (_) {
-      return { valid: false, error: '网页链接格式无效' };
-    }
-    return { valid: true, kind: 'web', url: trimmed, scheme };
-  }
-  return { valid: true, kind: 'custom', url: trimmed, scheme };
+if (
+  (!globalThis.QLDock || !globalThis.QLDock.protocol || !globalThis.QLDock.store) &&
+  typeof importScripts === 'function'
+) {
+  importScripts('shared/protocol.js', 'shared/store.js');
 }
 
 function createTab(url, openerTabId) {
@@ -77,9 +40,34 @@ function isSchemeKnown(scheme) {
         resolve(false);
         return;
       }
-      chrome.storage.local.get([STORAGE_KEY_KNOWN_SCHEMES], (res) => {
-        const map = res && res[STORAGE_KEY_KNOWN_SCHEMES];
+      const knownSchemesKey = globalThis.QLDock.store.STORAGE_KEY_KNOWN_SCHEMES;
+      chrome.storage.local.get([knownSchemesKey], (res) => {
+        const map = res && res[knownSchemesKey];
         resolve(Boolean(map && map[scheme]));
+      });
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+function isLauncherTabActive(launcherTabId) {
+  if (typeof launcherTabId !== 'number' || launcherTabId < 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    try {
+      if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+        resolve(false);
+        return;
+      }
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve(false);
+          return;
+        }
+        const activeTab = Array.isArray(tabs) && tabs[0];
+        resolve(Boolean(activeTab && activeTab.id === launcherTabId));
       });
     } catch (_) {
       resolve(false);
@@ -100,14 +88,24 @@ function closeLauncherTab(launcherTabId, openerTabId) {
       });
     };
 
-    if (typeof openerTabId === 'number' && openerTabId >= 0 && openerTabId !== launcherTabId) {
-      chrome.tabs.update(openerTabId, { active: true }, () => {
-        void chrome.runtime.lastError;
-        finishRemove();
-      });
-    } else {
+    const canActivateOpener =
+      typeof openerTabId === 'number' && openerTabId >= 0 && openerTabId !== launcherTabId;
+
+    if (!canActivateOpener) {
       finishRemove();
+      return;
     }
+
+    isLauncherTabActive(launcherTabId).then((isActive) => {
+      if (isActive) {
+        chrome.tabs.update(openerTabId, { active: true }, () => {
+          void chrome.runtime.lastError;
+          finishRemove();
+        });
+      } else {
+        finishRemove();
+      }
+    });
   });
 }
 
@@ -143,7 +141,6 @@ function isContentScriptSender(sender) {
   if (!sender || !sender.tab) return false;
   return /^https?:\/\//i.test(getSenderUrl(sender));
 }
-
 function isLauncherSender(sender) {
   if (!sender || !sender.tab || typeof sender.tab.id !== 'number') return false;
   const launcherBase = chrome.runtime.getURL('launcher/launch.html');
@@ -163,13 +160,14 @@ function isSavedShortcutUrl(targetUrl) {
         resolve(false);
         return;
       }
-      chrome.storage.local.get([STORAGE_KEY_ITEMS], (res) => {
+      const itemsKey = globalThis.QLDock.store.STORAGE_KEY_ITEMS;
+      chrome.storage.local.get([itemsKey], (res) => {
         const err = chrome.runtime && chrome.runtime.lastError;
         if (err) {
           resolve(false);
           return;
         }
-        const items = res && res[STORAGE_KEY_ITEMS];
+        const items = res && res[itemsKey];
         if (!Array.isArray(items)) {
           resolve(false);
           return;
@@ -183,7 +181,6 @@ function isSavedShortcutUrl(targetUrl) {
     }
   });
 }
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) {
     return false;
@@ -191,7 +188,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'QLDOCK_CLOSE_LAUNCHER') {
     if (!isLauncherSender(sender)) {
-      sendResponse({ ok: false, error: '未授权的关闭请求' });
+      sendResponse({ ok: false, error: '仅允许中转页请求关闭自身' });
       return false;
     }
     const launcherTabId = sender.tab.id;
@@ -204,9 +201,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  const check = classifyUrl(message.url);
+  const check = globalThis.QLDock.protocol.validateUrl(message.url);
   if (!check.valid) {
-    sendResponse({ ok: false, error: check.error });
+    sendResponse({ ok: false, error: check.reason });
     return false;
   }
 
