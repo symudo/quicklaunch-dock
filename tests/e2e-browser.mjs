@@ -8,12 +8,13 @@ import { spawn } from 'node:child_process';
 const ROOT = path.resolve(process.cwd());
 const EXT_DIR = path.join(ROOT, 'dist', 'chrome-edge');
 
-const BROWSERS = [
-  ...(process.env.E2E_BROWSER_EXE ? [{ name: 'Custom', exe: process.env.E2E_BROWSER_EXE }] : []),
-  { name: 'Edge', exe: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' },
-  { name: 'Chrome', exe: '/usr/bin/google-chrome' },
-  { name: 'Chromium', exe: '/usr/bin/chromium' }
-];
+const BROWSERS = process.env.E2E_BROWSER_EXE
+  ? [{ name: 'Custom', exe: process.env.E2E_BROWSER_EXE }]
+  : [
+      { name: 'Edge', exe: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' },
+      { name: 'Chrome', exe: '/usr/bin/google-chrome' },
+      { name: 'Chromium', exe: '/usr/bin/chromium' }
+    ];
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -119,6 +120,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
   } else {
     launchArgs.push(`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`);
   }
+  if (Array.isArray(browser.extraArgs) && browser.extraArgs.length) {
+    launchArgs.push(...browser.extraArgs);
+  }
   launchArgs.push(testPageUrl);
 
   const proc = spawn(browser.exe, launchArgs, { stdio: 'ignore' });
@@ -207,14 +211,14 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
     assert.equal(mounted, true, `[${browser.name}] Shadow DOM 边缘拉手未注入`);
     console.log(`[E2E:${browser.name}] ✓ Shadow DOM 边缘拉手注入成功`);
 
-    // 2. 验证悬停拉手自动展开
+    // 2. 验证悬停拉手自动展开（等待 100ms 防误触 + 200ms 滑出过渡动画结束）
     await pageCdp.eval(`
       (() => {
         const hit = document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-handle-hit');
         hit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
       })()
     `);
-    await sleep(220);
+    await sleep(380);
     const isOpenAfterHover = await pageCdp.eval(`
       document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-open')
     `);

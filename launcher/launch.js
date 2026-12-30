@@ -104,35 +104,15 @@
       }
     }, 950);
   } else {
-    // 首次使用此协议：留足时间勾选“始终允许”，并在用户切去外部软件后自动记住并关闭
+    // 首次使用此协议：由用户显式确认已勾选“始终允许”，避免切走标签页时误判已授权
     statusEl.textContent =
-      '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开；以后将自动关闭并返回原网页。';
+      '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开，完成后点击下方“已勾选，以后自动关”以启用后续自动关闭。';
     markKnownBtn.style.display = '';
     markKnownBtn.addEventListener('click', async () => {
+      markKnownBtn.disabled = true;
       clearAutoClose();
       await markSchemeAuthorized();
       closeAndReturn();
-    });
-
-    const scheduleFirstTimeClose = (delayMs) => {
-      if (paused) return;
-      clearAutoClose();
-      autoCloseTimer = setTimeout(async () => {
-        if (!paused) {
-          await markSchemeAuthorized();
-          closeAndReturn();
-        }
-      }, delayMs);
-    };
-
-    // 仅当页面确实进入后台不可见状态（如切走标签页或最小化浏览器）才自动记住并关闭，
-    // 绝不在单纯 window.blur 后强制倒计时关闭，防止用户阅读系统确认框超过几秒时误关确认框或误标已授权。
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        scheduleFirstTimeClose(1000);
-      } else {
-        clearAutoClose();
-      }
     });
   }
 
