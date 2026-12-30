@@ -48,7 +48,6 @@
 
   let isOpen = false;
   let isLocked = false;
-  let isDrawerFocusWithin = false;
   let hoverOpenEnabled = true;
   let currentTopPercent = 42;
   let isSettingsLoaded = false;
@@ -56,11 +55,18 @@
   let isFullscreen = Boolean(document.fullscreenElement);
   let openTimer = null;
   let closeTimer = null;
+  let launchCloseTimer = null;
+  let dragResetTimer = null;
   let isDragging = false;
   let dragStartY = 0;
   let dragStartPercent = 42;
   let didDragMove = false;
   const currentHostname = (window.location && window.location.hostname) || '';
+
+  function isDrawerFocused() {
+    const active = shadow.activeElement;
+    return Boolean(active && drawer.contains(active));
+  }
 
   function isHostVisible() {
     return isSettingsLoaded && !isHostHidden && !isFullscreen && host.style.display !== 'none';
@@ -71,7 +77,8 @@
     if (shouldHide) {
       clearTimers();
       isOpen = false;
-      isDrawerFocusWithin = false;
+      isDragging = false;
+      didDragMove = false;
       drawer.inert = true;
       handleHit.setAttribute('aria-expanded', 'false');
       wrap.classList.remove('is-open');
@@ -83,14 +90,26 @@
     }
   }
 
+  function clearCloseTimers() {
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+    if (launchCloseTimer) {
+      clearTimeout(launchCloseTimer);
+      launchCloseTimer = null;
+    }
+  }
+
   function clearTimers() {
     if (openTimer) {
       clearTimeout(openTimer);
       openTimer = null;
     }
-    if (closeTimer) {
-      clearTimeout(closeTimer);
-      closeTimer = null;
+    clearCloseTimers();
+    if (dragResetTimer) {
+      clearTimeout(dragResetTimer);
+      dragResetTimer = null;
     }
   }
 
@@ -139,7 +158,6 @@
       positionDrawer();
     } else {
       pendingFocusDrawer = false;
-      isDrawerFocusWithin = false;
     }
     wrap.classList.toggle('is-open', isOpen);
     if (isOpen && openOpts.focusDrawer) {
@@ -164,10 +182,7 @@
 
   function scheduleOpen() {
     if (isDragging || !isHostVisible()) return;
-    if (closeTimer) {
-      clearTimeout(closeTimer);
-      closeTimer = null;
-    }
+    clearCloseTimers();
     if (isOpen) return;
     ensurePanelMounted();
     if (openTimer) {
@@ -181,19 +196,27 @@
   }
 
   function scheduleClose() {
-    if (isLocked || isDragging || isDrawerFocusWithin) return;
+    if (isLocked || isDragging || isDrawerFocused()) return;
     if (openTimer) {
       clearTimeout(openTimer);
       openTimer = null;
     }
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
     closeTimer = setTimeout(() => {
-      if (!isLocked && !isDragging && !isDrawerFocusWithin) {
+      closeTimer = null;
+      if (!isLocked && !isDragging && !isDrawerFocused()) {
         setOpen(false);
       }
     }, 320);
   }
 
   handleHit.addEventListener('mouseenter', () => {
+    if (isOpen) {
+      clearCloseTimers();
+    }
     if (hoverOpenEnabled) {
       scheduleOpen();
     }
@@ -204,10 +227,7 @@
   });
 
   drawer.addEventListener('mouseenter', () => {
-    if (closeTimer) {
-      clearTimeout(closeTimer);
-      closeTimer = null;
-    }
+    clearCloseTimers();
   });
 
   drawer.addEventListener('mouseleave', () => {
@@ -215,22 +235,16 @@
   });
 
   drawer.addEventListener('focusin', () => {
-    isDrawerFocusWithin = true;
-    if (closeTimer) {
-      clearTimeout(closeTimer);
-      closeTimer = null;
-    }
-  });
-
-  drawer.addEventListener('focusout', (e) => {
-    if (!e.relatedTarget || !drawer.contains(e.relatedTarget)) {
-      isDrawerFocusWithin = false;
-    }
+    clearCloseTimers();
   });
 
   handleHit.addEventListener('click', (e) => {
     if (didDragMove) {
       didDragMove = false;
+      if (dragResetTimer) {
+        clearTimeout(dragResetTimer);
+        dragResetTimer = null;
+      }
       return;
     }
     clearTimers();
@@ -279,7 +293,12 @@
     isDragging = false;
     if (didDragMove) {
       store.saveSettings({ topPercent: currentTopPercent }).catch(() => {});
-      setTimeout(() => {
+      if (dragResetTimer) {
+        clearTimeout(dragResetTimer);
+        dragResetTimer = null;
+      }
+      dragResetTimer = setTimeout(() => {
+        dragResetTimer = null;
         didDragMove = false;
       }, 60);
     }
@@ -308,9 +327,8 @@
       currentHostname,
       onLockChange(locked) {
         isLocked = locked;
-        if (locked && closeTimer) {
-          clearTimeout(closeTimer);
-          closeTimer = null;
+        if (locked) {
+          clearCloseTimers();
         }
       },
       onSettingsChange(settings) {
@@ -327,7 +345,16 @@
       },
       onLaunched() {
         if (!isLocked) {
-          setTimeout(() => setOpen(false), 450);
+          if (launchCloseTimer) {
+            clearTimeout(launchCloseTimer);
+            launchCloseTimer = null;
+          }
+          launchCloseTimer = setTimeout(() => {
+            launchCloseTimer = null;
+            if (!isLocked && !isDragging && !isDrawerFocused()) {
+              setOpen(false);
+            }
+          }, 450);
         }
       }
     });
