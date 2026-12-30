@@ -175,10 +175,14 @@
     });
   }
 
+  function normalizeItemsList(raw) {
+    const rawItems = Array.isArray(raw) ? raw : [];
+    return rawItems.map(normalizeItem).filter(Boolean);
+  }
+
   async function loadItems() {
     const data = await storageGet([STORAGE_KEY_ITEMS]);
-    const rawItems = Array.isArray(data[STORAGE_KEY_ITEMS]) ? data[STORAGE_KEY_ITEMS] : [];
-    return rawItems.map(normalizeItem).filter(Boolean);
+    return normalizeItemsList(data[STORAGE_KEY_ITEMS]);
   }
 
   async function loadSettings() {
@@ -188,10 +192,14 @@
 
   async function loadAll() {
     const data = await storageGet([STORAGE_KEY_ITEMS, STORAGE_KEY_SETTINGS]);
-    const rawItems = Array.isArray(data[STORAGE_KEY_ITEMS]) ? data[STORAGE_KEY_ITEMS] : [];
-    const items = rawItems.map(normalizeItem).filter(Boolean);
+    const items = normalizeItemsList(data[STORAGE_KEY_ITEMS]);
     const settings = normalizeSettings(data[STORAGE_KEY_SETTINGS]);
     return { items, settings };
+  }
+
+  async function loadSettings() {
+    const data = await storageGet([STORAGE_KEY_SETTINGS]);
+    return normalizeSettings(data[STORAGE_KEY_SETTINGS]);
   }
 
   let writeQueue = Promise.resolve();
@@ -203,7 +211,7 @@
   }
 
   async function writeItemsUnlocked(items) {
-    const clean = (Array.isArray(items) ? items : []).map(normalizeItem).filter(Boolean);
+    const clean = normalizeItemsList(items);
     await storageSet({ [STORAGE_KEY_ITEMS]: clean });
     return clean;
   }
@@ -227,9 +235,9 @@
       if (!item) {
         throw new Error('名称或链接格式无效');
       }
-      const { items } = await loadAll();
+      const items = await loadItems();
       const next = items.concat([item]);
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return { item, items: next };
     });
   }
@@ -239,42 +247,42 @@
       const normalized = (Array.isArray(rawItems) ? rawItems : [])
         .map((r) => normalizeItem(Object.assign({}, r, { id: createId() })))
         .filter(Boolean);
-      const { items } = await loadAll();
+      const items = await loadItems();
       if (normalized.length === 0) {
         return { added: [], items };
       }
       const next = items.concat(normalized);
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return { added: normalized, items: next };
     });
   }
 
   function updateItem(id, patch) {
     return enqueueWrite(async () => {
-      const { items } = await loadAll();
+      const items = await loadItems();
       const idx = items.findIndex((x) => x.id === id);
       if (idx === -1) throw new Error('未找到对应的快捷方式');
       const updated = normalizeItem(Object.assign({}, items[idx], patch, { id }));
       if (!updated) throw new Error('名称或链接格式无效');
       const next = items.slice();
       next[idx] = updated;
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return { item: updated, items: next };
     });
   }
 
   function removeItem(id) {
     return enqueueWrite(async () => {
-      const { items } = await loadAll();
+      const items = await loadItems();
       const next = items.filter((x) => x.id !== id);
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return next;
     });
   }
 
   function moveItem(id, direction) {
     return enqueueWrite(async () => {
-      const { items } = await loadAll();
+      const items = await loadItems();
       const idx = items.findIndex((x) => x.id === id);
       if (idx === -1) return items;
       const targetIdx = idx + (direction < 0 ? -1 : 1);
@@ -282,7 +290,7 @@
       const next = items.slice();
       const [moved] = next.splice(idx, 1);
       next.splice(targetIdx, 0, moved);
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return next;
     });
   }
@@ -290,16 +298,16 @@
   function reorderItems(fromId, toId) {
     return enqueueWrite(async () => {
       if (!fromId || !toId || fromId === toId) {
-        return (await loadAll()).items;
+        return loadItems();
       }
-      const { items } = await loadAll();
+      const items = await loadItems();
       const fromIdx = items.findIndex((x) => x.id === fromId);
       const toIdx = items.findIndex((x) => x.id === toId);
       if (fromIdx === -1 || toIdx === -1) return items;
       const next = items.slice();
       const [moved] = next.splice(fromIdx, 1);
       next.splice(toIdx, 0, moved);
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return next;
     });
   }
@@ -348,14 +356,14 @@
 
   function addSampleItems() {
     return enqueueWrite(async () => {
-      const { items } = await loadAll();
+      const items = await loadItems();
       const existingUrls = new Set(items.map((x) => x.url.toLowerCase()));
       const toAdd = SAMPLE_ITEMS
         .filter((s) => !existingUrls.has(s.url.toLowerCase()))
         .map((s) => normalizeItem(Object.assign({}, s, { id: createId() })))
         .filter(Boolean);
       const next = items.concat(toAdd);
-      await writeItemsUnlocked(next);
+      await storageSet({ [STORAGE_KEY_ITEMS]: next });
       return next;
     });
   }
@@ -403,7 +411,8 @@
         payload[STORAGE_KEY_SETTINGS] = settings;
       }
       await storageSet(payload);
-      return loadAll();
+      const finalSettings = settings || (await loadSettings());
+      return { items, settings: finalSettings };
     });
   }
 
@@ -416,70 +425,71 @@
     const watchSettings = opts.settings !== false;
     const listener = (changes, areaName) => {
       if (areaName !== 'local' || !changes) return;
-      const itemsChange =
-        watchItems && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_ITEMS)
-          ? changes[STORAGE_KEY_ITEMS]
-          : null;
-      const settingsChange =
-        watchSettings && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS)
-          ? changes[STORAGE_KEY_SETTINGS]
-          : null;
-      if (!itemsChange && !settingsChange) return;
-
-      let cachedItems;
-      let hasCachedItems = false;
-      let cachedSettings;
-      let hasCachedSettings = false;
-      let cachedOldSettings;
-      let hasCachedOldSettings = false;
-
-      const payload = {
-        itemsChanged: Boolean(itemsChange),
-        settingsChanged: Boolean(settingsChange)
-      };
-
-      if (itemsChange) {
-        Object.defineProperty(payload, 'items', {
+      const hasItems = watchItems && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_ITEMS);
+      const hasSettings =
+        watchSettings && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS);
+      if (!hasItems && !hasSettings) return;
+      const delta = {};
+      if (hasItems) {
+        let cachedItems;
+        let hasCachedItems = false;
+        const rawItems = changes[STORAGE_KEY_ITEMS] && changes[STORAGE_KEY_ITEMS].newValue;
+        Object.defineProperty(delta, 'items', {
           enumerable: true,
           get() {
             if (!hasCachedItems) {
-              const rawItems = Array.isArray(itemsChange.newValue) ? itemsChange.newValue : [];
-              cachedItems = rawItems.map(normalizeItem).filter(Boolean);
+              cachedItems = normalizeItemsList(rawItems);
               hasCachedItems = true;
             }
             return cachedItems;
           }
         });
       }
-
-      if (settingsChange) {
-        Object.defineProperty(payload, 'settings', {
+      if (hasSettings) {
+        let cachedSettings;
+        let hasCachedSettings = false;
+        const rawSettings = changes[STORAGE_KEY_SETTINGS] && changes[STORAGE_KEY_SETTINGS].newValue;
+        Object.defineProperty(delta, 'settings', {
           enumerable: true,
           get() {
             if (!hasCachedSettings) {
-              cachedSettings = normalizeSettings(settingsChange.newValue);
+              cachedSettings = normalizeSettings(rawSettings);
               hasCachedSettings = true;
             }
             return cachedSettings;
           }
         });
-        if (settingsChange.oldValue !== undefined) {
-          Object.defineProperty(payload, 'oldSettings', {
-            enumerable: true,
-            get() {
-              if (!hasCachedOldSettings) {
-                cachedOldSettings = normalizeSettings(settingsChange.oldValue);
-                hasCachedOldSettings = true;
-              }
-              return cachedOldSettings;
-            }
-          });
-        }
       }
-
       try {
-        callback(payload);
+        const result = callback(delta);
+        if (result && typeof result.catch === 'function') {
+          result.catch(() => {});
+        }
       } catch (_) {}
+    };
+    global.chrome.storage.onChanged.addListener(listener);
+    return () => {
+      global.chrome.storage.onChanged.removeListener(listener);
+    };
+  }
+
+  function onSettingsChange(callback) {
+    if (!global.chrome || !global.chrome.storage || !global.chrome.storage.onChanged) {
+      return () => {};
+    }
+    const listener = (changes, areaName) => {
+      if (areaName !== 'local' || !changes) return;
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS)) {
+        const nextSettings = normalizeSettings(
+          changes[STORAGE_KEY_SETTINGS] && changes[STORAGE_KEY_SETTINGS].newValue
+        );
+        try {
+          const result = callback(nextSettings);
+          if (result && typeof result.catch === 'function') {
+            result.catch(() => {});
+          }
+        } catch (_) {}
+      }
     };
     global.chrome.storage.onChanged.addListener(listener);
     return () => {
@@ -531,6 +541,7 @@
     loadItems,
     loadSettings,
     loadAll,
+    loadSettings,
     saveItems,
     saveSettings,
     toggleHiddenHost,
@@ -548,6 +559,7 @@
     parseImportPayload,
     importFromJson,
     onChange,
+    onSettingsChange,
     openLink
   };
 
@@ -557,4 +569,4 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this);
+})(globalThis);
