@@ -1,6 +1,4 @@
-(function () {
-  'use strict';
-
+(() => {
   const app = document.getElementById('app');
   if (!app || !window.QLDock) return;
 
@@ -21,7 +19,7 @@
     mode: isTabMode ? 'tab' : 'popup',
     initialView,
     onSettingsChange(settings) {
-      const theme = (settings && settings.theme) || 'auto';
+      const theme = settings?.theme || 'auto';
       app.setAttribute('data-theme', theme);
       if (isTabMode) {
         document.body.setAttribute('data-theme', theme);

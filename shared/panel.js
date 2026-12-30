@@ -1,6 +1,4 @@
-(function (global) {
-  'use strict';
-
+((global) => {
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
 
   function el(tag, className, text) {
@@ -12,7 +10,7 @@
 
   function resizeImageToDataUrl(file, maxSize) {
     return new Promise((resolve, reject) => {
-      if (!file || !file.type || !file.type.startsWith('image/')) {
+      if (!file?.type?.startsWith('image/')) {
         reject(new Error('请选择有效的图片文件'));
         return;
       }
@@ -76,7 +74,7 @@
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
 
-    let state = {
+    const state = {
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
@@ -99,8 +97,7 @@
     let draggedItemId = null;
     let fileDragDepth = 0;
 
-    const panelClass =
-      'ql-panel' + (mode === 'popup' ? ' is-popup' : mode === 'tab' ? ' is-tab' : '');
+    const panelClass = `ql-panel${mode === 'popup' ? ' is-popup' : mode === 'tab' ? ' is-tab' : ''}`;
     const panel = el('div', panelClass);
     container.appendChild(panel);
 
@@ -109,7 +106,7 @@
     dropOverlay.appendChild(el('div', 'ql-drop-overlay-sub', '支持 URL 协议管理器与 Windows regedit 导出'));
 
     function isFileDragEvent(e) {
-      const types = e.dataTransfer && e.dataTransfer.types;
+      const types = e.dataTransfer?.types;
       if (!types) return false;
       return Array.from(types).includes('Files');
     }
@@ -158,8 +155,8 @@
       if (!isFileDragEvent(e)) return;
       e.preventDefault();
       resetFileDragOverlay();
-      const files = e.dataTransfer && e.dataTransfer.files;
-      const file = files && files[0];
+      const files = e.dataTransfer?.files;
+      const file = files?.[0];
       if (!file) return;
       if (!/\.reg$/i.test(file.name || '')) {
         showToast('请拖入 .reg 格式的注册表导出文件');
@@ -179,7 +176,7 @@
     regFileInput.addEventListener('change', async (e) => {
       state.filePicking = false;
       notifyLock();
-      const file = e.target.files && e.target.files[0];
+      const file = e.target.files?.[0];
       regFileInput.value = '';
       if (!file) return;
       await handleRegFileSelected(file);
@@ -222,7 +219,7 @@
         state.view = 'reg-import';
         render();
       } catch (err) {
-        showToast('解析 .reg 失败：' + ((err && err.message) || '格式错误'));
+        showToast(`解析 .reg 失败：${err?.message || '格式错误'}`);
       }
     }
 
@@ -234,12 +231,12 @@
       try {
         await fn();
       } catch (err) {
-        showToast((err && err.message) || '操作失败，请重试');
+        showToast(err?.message || '操作失败，请重试');
       }
     }
 
     function openInTabForFileAction(targetView) {
-      if (global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL) {
+      if (global.chrome?.tabs && global.chrome.runtime?.getURL) {
         const url =
           global.chrome.runtime.getURL('popup/popup.html') +
           '?tab=1&view=' +
@@ -345,7 +342,7 @@
         }
         notifyLock();
       }
-      showToast('正在打开 ' + item.name + '...');
+      showToast(`正在打开 ${item.name}...`);
       if (typeof opts.onLaunched === 'function') {
         opts.onLaunched(item);
       }
@@ -355,7 +352,7 @@
       try {
         const check = protocol.validateUrl(item.url);
         if (!check.valid) {
-          showToast('打开失败：' + check.reason);
+          showToast(`打开失败：${check.reason}`);
           return;
         }
         // 默认“原页静默直连”模式：在网页边缘点击自定义协议时直接于当前页拉起，绝不新开标签页
@@ -367,7 +364,7 @@
         await store.openLink(item);
         finishAfterLaunch(item);
       } catch (err) {
-        showToast('打开失败：' + (err && err.message ? err.message : '未知错误'));
+        showToast(`打开失败：${err?.message ? err.message : '未知错误'}`);
       }
     }
 
@@ -382,10 +379,10 @@
             ? '编辑快捷方式'
             : '新增快捷方式'
           : state.view === 'settings'
-          ? '面板设置'
-          : state.view === 'reg-import'
-          ? '从 .reg 批量导入'
-          : 'QuickLaunch';
+            ? '面板设置'
+            : state.view === 'reg-import'
+              ? '从 .reg 批量导入'
+              : 'QuickLaunch';
       brand.appendChild(dot);
       brand.appendChild(el('span', '', titleText));
       header.appendChild(brand);
@@ -405,11 +402,7 @@
         });
         actions.appendChild(backBtn);
       } else {
-        const layoutBtn = el(
-          'button',
-          'ql-icon-btn',
-          state.settings.layout === 'grid' ? '☰' : '⊞'
-        );
+        const layoutBtn = el('button', 'ql-icon-btn', state.settings.layout === 'grid' ? '☰' : '⊞');
         layoutBtn.type = 'button';
         layoutBtn.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
         layoutBtn.addEventListener('click', () => {
@@ -423,7 +416,7 @@
         actions.appendChild(layoutBtn);
 
         if (mode === 'dock') {
-          const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''), '📌');
+          const pinBtn = el('button', `ql-icon-btn${state.pinned ? ' is-active' : ''}`, '📌');
           pinBtn.type = 'button';
           pinBtn.title = state.pinned ? '取消固定面板' : '固定展开面板';
           pinBtn.addEventListener('click', () => {
@@ -461,9 +454,7 @@
     function getFilteredItems() {
       const kw = state.search.trim().toLowerCase();
       if (!kw) return state.items;
-      return state.items.filter(
-        (x) => x.name.toLowerCase().includes(kw) || x.url.toLowerCase().includes(kw)
-      );
+      return state.items.filter((x) => x.name.toLowerCase().includes(kw) || x.url.toLowerCase().includes(kw));
     }
 
     function clearStaleSearch() {
@@ -510,7 +501,9 @@
         draggedItemId = null;
         node.classList.remove('is-dragging');
         if (itemsHostRef) {
-          itemsHostRef.querySelectorAll('.is-drag-over').forEach((n) => n.classList.remove('is-drag-over'));
+          itemsHostRef.querySelectorAll('.is-drag-over').forEach((n) => {
+            n.classList.remove('is-drag-over');
+          });
         }
       });
     }
@@ -574,11 +567,7 @@
         const empty = el('div', 'ql-empty');
         empty.appendChild(el('div', 'ql-empty-title', '还没有快捷启动项'));
         empty.appendChild(
-          el(
-            'div',
-            'ql-empty-desc',
-            '添加本地软件的自定义协议（如 vscode://、obsidian://、steam://），随时一键直达。'
-          )
+          el('div', 'ql-empty-desc', '添加本地软件的自定义协议（如 vscode://、obsidian://、steam://），随时一键直达。')
         );
         const btns = el('div', 'ql-empty-actions');
         const addBtn = el('button', 'ql-btn is-primary', '+ 立即添加');
@@ -626,7 +615,7 @@
         const list = el('div', 'ql-list');
         filtered.forEach((item) => {
           const row = el('div', 'ql-row');
-          row.title = item.name + '\n' + item.url;
+          row.title = `${item.name}\n${item.url}`;
           row.addEventListener('click', () => handleLaunch(item));
           if (canDragSort) bindDragSort(row, item.id);
 
@@ -656,7 +645,7 @@
         const grid = el('div', 'ql-grid');
         filtered.forEach((item) => {
           const card = el('div', 'ql-card');
-          card.title = item.name + '\n' + item.url;
+          card.title = `${item.name}\n${item.url}`;
           card.addEventListener('click', () => handleLaunch(item));
           if (canDragSort) bindDragSort(card, item.id);
 
@@ -682,11 +671,9 @@
     }
 
     function renderFormView() {
-      const existing = state.editingId
-        ? state.items.find((x) => x.id === state.editingId)
-        : null;
+      const existing = state.editingId ? state.items.find((x) => x.id === state.editingId) : null;
 
-      let formState = {
+      const formState = {
         name: existing ? existing.name : '',
         url: existing ? existing.url : '',
         iconType: existing ? existing.iconType : 'auto'
@@ -826,7 +813,7 @@
           fileInput.addEventListener('change', async (e) => {
             state.filePicking = false;
             notifyLock();
-            const file = e.target.files && e.target.files[0];
+            const file = e.target.files?.[0];
             fileInput.value = '';
             if (!file) return;
             try {
@@ -854,7 +841,7 @@
       }
 
       types.forEach((t) => {
-        const btn = el('button', 'ql-seg-btn' + (formState.iconType === t.key ? ' is-active' : ''), t.label);
+        const btn = el('button', `ql-seg-btn${formState.iconType === t.key ? ' is-active' : ''}`, t.label);
         btn.type = 'button';
         btn.addEventListener('click', () => {
           formState.iconType = t.key;
@@ -962,8 +949,8 @@
           formState.iconType === 'emoji'
             ? iconDraft.emoji.trim()
             : formState.iconType === 'image'
-            ? iconDraft.image.trim()
-            : '';
+              ? iconDraft.image.trim()
+              : '';
 
         if (formState.iconType === 'image' && activeIconValue && !protocol.validateImageUrl(activeIconValue)) {
           errorText.textContent = '图片地址无效，请填 http(s) 图片链接或上传本地图片';
@@ -982,11 +969,11 @@
             const res = await store.updateItem(existing.id, payload);
             state.items = res.items;
             clearStaleSearch();
-            showToast('已更新 ' + name);
+            showToast(`已更新 ${name}`);
           } else {
             const res = await store.addItem(payload);
             state.items = res.items;
-            showToast('已添加 ' + name);
+            showToast(`已添加 ${name}`);
           }
           state.view = 'list';
           state.editingId = null;
@@ -1014,9 +1001,9 @@
       function addSegField(labelText, optionsList, currentValue, onSelect, isTwo) {
         const field = el('div', 'ql-field');
         field.appendChild(el('label', 'ql-label', labelText));
-        const seg = el('div', 'ql-seg' + (isTwo ? ' is-two' : ''));
+        const seg = el('div', `ql-seg${isTwo ? ' is-two' : ''}`);
         optionsList.forEach((opt) => {
-          const btn = el('button', 'ql-seg-btn' + (currentValue === opt.value ? ' is-active' : ''), opt.label);
+          const btn = el('button', `ql-seg-btn${currentValue === opt.value ? ' is-active' : ''}`, opt.label);
           btn.type = 'button';
           btn.addEventListener('click', () => {
             runSafe(() => onSelect(opt.value));
@@ -1114,7 +1101,7 @@
           const isHiddenNow = store.isHostHidden(state.settings, currentHostname);
           const toggleSiteBtn = el(
             'button',
-            'ql-btn is-sm' + (isHiddenNow ? ' is-primary' : ''),
+            `ql-btn is-sm${isHiddenNow ? ' is-primary' : ''}`,
             isHiddenNow ? `在 ${currentHostname} 恢复显示` : `在 ${currentHostname} 隐藏边缘栏`
           );
           toggleSiteBtn.type = 'button';
@@ -1199,7 +1186,7 @@
       importInput.addEventListener('change', async (e) => {
         state.filePicking = false;
         notifyLock();
-        const file = e.target.files && e.target.files[0];
+        const file = e.target.files?.[0];
         importInput.value = '';
         if (!file) return;
         if (typeof file.size === 'number' && file.size > MAX_REG_FILE_BYTES) {
@@ -1215,7 +1202,7 @@
           showToast(`已成功导入 ${loaded.items.length} 项配置`);
           render();
         } catch (err) {
-          showToast('导入失败：' + (err.message || '格式错误'));
+          showToast(`导入失败：${err.message || '格式错误'}`);
         }
       });
 
@@ -1483,11 +1470,11 @@
         render();
         if (mode === 'popup' && !didPopupAutoFocus && searchInputRef) {
           didPopupAutoFocus = true;
-          setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
+          setTimeout(() => searchInputRef?.focus(), 20);
         }
       } catch (err) {
         render();
-        showToast((err && err.message) || '读取配置失败');
+        showToast(err?.message || '读取配置失败');
       }
     }
 

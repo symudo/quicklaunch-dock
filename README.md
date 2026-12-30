@@ -16,24 +16,44 @@
 ## 安装方式
 
 ### Chrome / Edge
+
 1. 前往本仓库 **Releases**（或 GitHub Actions 构建产物）下载 `quicklaunch-dock-chrome-edge.zip` 并解压（或直接克隆本仓库）。
 2. 打开 `chrome://extensions/` 或 `edge://extensions/`，开启右上角 **开发者模式**。
 3. 点击 **加载已解压的扩展程序**，选择解压后的文件夹即可。
 
 ### Firefox
+
 1. 下载云端构建产物 `quicklaunch-dock-firefox.zip`。
 2. **临时测试**：打开 `about:debugging#/runtime/this-firefox` → 点击「临时载入附加组件」→ 选择解压目录中的 `manifest.json`。
 3. **长期永久使用**：将 `quicklaunch-dock-firefox.zip` 上传至 [Mozilla Add-ons Developer Hub](https://addons.mozilla.org/developers/) 选择「自行分发（Self-distribution）」自动免费签名获取 `.xpi` 安装包。
 4. 安装后在 Firefox 扩展管理 → 权限中开启「访问所有网站的数据」，即可在所有网页显示边缘悬浮拉手。
 
-## 云端构建与测试
+## 云端构建、发布与本地开发
 
-本仓库配置了 GitHub Actions（`.github/workflows/build.yml`）：
-- 每次 `push` 自动执行自动化测试并产出 Chrome/Edge 与 Firefox 双端安装包（Workflow Artifacts）。
-- 推送 `v*` 版本标签（如 `git tag v1.0.0 && git push --tags`）会自动创建 GitHub Release 并附带双端 `.zip` 安装包。
+本仓库配置了两条职责分离的 GitHub Actions 工作流：
 
-本地如需运行测试或打包（需 Node.js 20+）：
+- **CI 检查与构建**（`.github/workflows/build.yml`）：以只读权限在每次 `push` / `pull_request`（`main`、`master`）与手动触发时执行 Biome 严格代码检查、自动化测试、双端打包及 ZIP 校验，并上传双端安装包（Workflow Artifacts）。
+- **版本发布**（`.github/workflows/release.yml`）：推送 `v*` 版本标签（如 `git tag v1.0.0 && git push --tags`）时自动执行测试打包，并在独立的发布作业中生成 `SHA256SUMS.txt` 校验文件与 SLSA 构建来源证明（Build Provenance），自动创建 GitHub Release。
+
+本地开发与验证（需 Node.js 20+；扩展运行时保持零依赖，仅安装开发期检查工具）：
+
 ```bash
+# 安装开发依赖（自动配置 simple-git-hooks 预提交钩子）
+npm ci
+
+# 严格执行 Biome Lint 与格式化检查（任何警告或错误均失败）
+npm run check
+
+# 自动格式化代码
+npm run format
+
+# 运行自动化测试
 node --test tests/*.test.mjs
+
+# 打包 Chrome/Edge 与 Firefox 双端 ZIP 安装包并校验完整性
 node scripts/build.mjs
+unzip -t dist/quicklaunch-dock-chrome-edge.zip
+unzip -t dist/quicklaunch-dock-firefox.zip
 ```
+
+更多贡献与本地/CI 对齐规范见 [`AGENTS.md`](./AGENTS.md)。

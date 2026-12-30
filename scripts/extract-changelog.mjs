@@ -37,6 +37,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
 
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   const content = notes || `### ${tag}\n\n本版本更新内容请查看提交记录与 CHANGELOG.md。`;
-  fs.writeFileSync(outFile, content + '\n', 'utf8');
+  fs.writeFileSync(outFile, `${content}\n`, 'utf8');
   console.log(`[changelog] ${tag} -> ${outFile} (${notes ? 'matched CHANGELOG.md' : 'fallback'})`);
 }

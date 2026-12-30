@@ -5,14 +5,7 @@ import zlib from 'node:zlib';
 const ROOT = path.resolve(process.cwd());
 const DIST = path.join(ROOT, 'dist');
 
-const EXTENSION_ENTRIES = [
-  'background.js',
-  'icons',
-  'shared',
-  'content',
-  'popup',
-  'launcher'
-];
+const EXTENSION_ENTRIES = ['background.js', 'icons', 'shared', 'content', 'popup', 'launcher'];
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -56,7 +49,7 @@ function createZip(sourceDir, outZipPath) {
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
     localHeader.writeUInt16LE(0x0800, 6); // UTF-8
-    localHeader.writeUInt16LE(8, 8);      // Deflate
+    localHeader.writeUInt16LE(8, 8); // Deflate
     localHeader.writeUInt16LE(0, 10);
     localHeader.writeUInt16LE(0x5421, 12);
     localHeader.writeUInt32LE(crc, 14);
@@ -124,11 +117,7 @@ function buildTarget(targetName, manifestFile, zipName) {
 
   const manifestSrc = path.join(ROOT, manifestFile);
   const manifestObj = JSON.parse(fs.readFileSync(manifestSrc, 'utf8'));
-  fs.writeFileSync(
-    path.join(outDir, 'manifest.json'),
-    JSON.stringify(manifestObj, null, 2) + '\n',
-    'utf8'
-  );
+  fs.writeFileSync(path.join(outDir, 'manifest.json'), `${JSON.stringify(manifestObj, null, 2)}\n`, 'utf8');
 
   for (const entry of EXTENSION_ENTRIES) {
     copyEntry(path.join(ROOT, entry), path.join(outDir, entry));

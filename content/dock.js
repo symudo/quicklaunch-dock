@@ -1,19 +1,18 @@
-(function (global) {
-  'use strict';
-
+((global) => {
   // 仅在顶层网页挂载，避免在广告/内嵌 iframe 内重复出现
   if (global.top !== global.self) return;
   if (document.getElementById('qldock-extension-host')) return;
 
-  const store = global.QLDock && global.QLDock.store;
-  const mountPanel = global.QLDock && global.QLDock.mountPanel;
-  const PANEL_CSS = global.QLDock && global.QLDock.PANEL_CSS;
+  const store = global.QLDock?.store;
+  const mountPanel = global.QLDock?.mountPanel;
+  const PANEL_CSS = global.QLDock?.PANEL_CSS;
   if (!store || !mountPanel || !PANEL_CSS) return;
 
   const host = document.createElement('qldock-root');
   host.id = 'qldock-extension-host';
   host.setAttribute('data-theme', 'auto');
-  host.style.cssText = 'all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647; pointer-events: none;';
+  host.style.cssText =
+    'all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647; pointer-events: none;';
 
   const shadow = host.attachShadow({ mode: 'open' });
 
@@ -51,7 +50,7 @@
   let dragStartY = 0;
   let dragStartPercent = 42;
   let didDragMove = false;
-  const currentHostname = (window.location && window.location.hostname) || '';
+  const currentHostname = window.location?.hostname || '';
 
   function updateVisibility() {
     const shouldHide = isHostHidden || isFullscreen;
@@ -83,12 +82,12 @@
     if (currentTopPercent <= 55) {
       const maxTop = Math.max(12, vh - estHeight - 12);
       const topPx = Math.max(12, Math.min(maxTop, Math.round(anchorY - 48)));
-      drawer.style.top = topPx + 'px';
+      drawer.style.top = `${topPx}px`;
       drawer.style.bottom = 'auto';
     } else {
       const maxBottom = Math.max(12, vh - estHeight - 12);
       const bottomPx = Math.max(12, Math.min(maxBottom, Math.round(vh - anchorY - 48)));
-      drawer.style.bottom = bottomPx + 'px';
+      drawer.style.bottom = `${bottomPx}px`;
       drawer.style.top = 'auto';
     }
   }
@@ -100,7 +99,7 @@
     isHostHidden = store.isHostHidden(settings, currentHostname);
     host.setAttribute('data-theme', settings.theme || 'auto');
     wrap.classList.toggle('is-left', settings.side === 'left');
-    handleHit.style.top = currentTopPercent + '%';
+    handleHit.style.top = `${currentTopPercent}%`;
     updateVisibility();
     positionDrawer();
   }
@@ -188,7 +187,7 @@
     const vh = window.innerHeight || 800;
     const deltaPercent = (dy / vh) * 100;
     currentTopPercent = Math.max(8, Math.min(88, Math.round(dragStartPercent + deltaPercent)));
-    handleHit.style.top = currentTopPercent + '%';
+    handleHit.style.top = `${currentTopPercent}%`;
     positionDrawer();
   });
 

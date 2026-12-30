@@ -1,6 +1,4 @@
-(function (global) {
-  'use strict';
-
+((global) => {
   const BLOCKED_SCHEMES = new Set([
     'javascript',
     'vbscript',
@@ -28,6 +26,13 @@
     ['#ef4444', '#dc2626']
   ];
 
+  function hasControlChars(str) {
+    for (let i = 0; i < str.length; i++) {
+      if (str.charCodeAt(i) <= 0x1f) return true;
+    }
+    return false;
+  }
+
   function validateUrl(rawUrl) {
     if (typeof rawUrl !== 'string') {
       return { valid: false, reason: '链接不能为空' };
@@ -36,7 +41,7 @@
     if (!trimmed) {
       return { valid: false, reason: '请输入链接或自定义协议（例如 vscode:// 或 obsidian://）' };
     }
-    if (/[\r\n\u0000-\u001f]/.test(trimmed)) {
+    if (hasControlChars(trimmed)) {
       return { valid: false, reason: '链接包含非法控制字符' };
     }
 
@@ -146,7 +151,7 @@
 
   function getSchemeLabel(url) {
     const match = SCHEME_REGEX.exec((url || '').trim());
-    return match ? match[1].toLowerCase() + '://' : '';
+    return match ? `${match[1].toLowerCase()}://` : '';
   }
 
   const api = {

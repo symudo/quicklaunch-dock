@@ -1,18 +1,16 @@
-(function (global) {
-  'use strict';
-
+((global) => {
   const STORAGE_KEY_ITEMS = 'qldock_items_v1';
   const STORAGE_KEY_SETTINGS = 'qldock_settings_v1';
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
 
   const DEFAULT_SETTINGS = {
-    side: 'right',        // 'right' | 'left'
-    topPercent: 42,       // 8 ~ 88
-    hoverOpen: true,      // true: 悬停滑出; false: 仅点击滑出
-    layout: 'grid',       // 'grid' | 'list'
-    theme: 'auto',        // 'auto' | 'light' | 'dark'
+    side: 'right', // 'right' | 'left'
+    topPercent: 42, // 8 ~ 88
+    hoverOpen: true, // true: 悬停滑出; false: 仅点击滑出
+    layout: 'grid', // 'grid' | 'list'
+    theme: 'auto', // 'auto' | 'light' | 'dark'
     launchMode: 'direct', // 'direct': 原页静默直连（不开新页）; 'relay': 同源中转（自动返回原页）
-    hiddenHosts: []       // 在指定域名隐藏网页边缘拉手
+    hiddenHosts: [] // 在指定域名隐藏网页边缘拉手
   };
 
   const SAMPLE_ITEMS = [
@@ -37,7 +35,7 @@
   ];
 
   function getProtocolHelper() {
-    if (global.QLDock && global.QLDock.protocol) {
+    if (global.QLDock?.protocol) {
       return global.QLDock.protocol;
     }
     if (typeof require === 'function') {
@@ -47,7 +45,7 @@
   }
 
   function createId() {
-    return 'ql_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+    return `ql_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   }
 
   function normalizeItem(raw) {
@@ -87,13 +85,19 @@
 
   function normalizeHost(host) {
     if (typeof host !== 'string') return '';
-    return host.trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#]/)[0];
+    return host
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .split(/[/?#]/)[0];
   }
 
   function normalizeSettings(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const topNum = Number(src.topPercent);
-    const topPercent = Number.isFinite(topNum) ? Math.max(8, Math.min(88, Math.round(topNum))) : DEFAULT_SETTINGS.topPercent;
+    const topPercent = Number.isFinite(topNum)
+      ? Math.max(8, Math.min(88, Math.round(topNum)))
+      : DEFAULT_SETTINGS.topPercent;
     const seenHosts = new Set();
     const hiddenHosts = [];
     if (Array.isArray(src.hiddenHosts)) {
@@ -123,7 +127,7 @@
   }
 
   function formatRuntimeError(err) {
-    const msg = err && err.message ? String(err.message) : String(err || '');
+    const msg = err?.message ? String(err.message) : String(err || '');
     if (/Extension context invalidated/i.test(msg)) {
       return new Error('扩展已更新或重载，请刷新当前网页后再试');
     }
@@ -136,12 +140,12 @@
   function storageGet(keys) {
     return new Promise((resolve, reject) => {
       try {
-        if (!global.chrome || !global.chrome.storage || !global.chrome.storage.local) {
+        if (!global.chrome?.storage?.local) {
           resolve({});
           return;
         }
         global.chrome.storage.local.get(keys, (result) => {
-          const err = global.chrome.runtime && global.chrome.runtime.lastError;
+          const err = global.chrome.runtime?.lastError;
           if (err) {
             reject(formatRuntimeError(err));
           } else {
@@ -157,12 +161,12 @@
   function storageSet(payload) {
     return new Promise((resolve, reject) => {
       try {
-        if (!global.chrome || !global.chrome.storage || !global.chrome.storage.local) {
+        if (!global.chrome?.storage?.local) {
           resolve();
           return;
         }
         global.chrome.storage.local.set(payload, () => {
-          const err = global.chrome.runtime && global.chrome.runtime.lastError;
+          const err = global.chrome.runtime?.lastError;
           if (err) {
             reject(formatRuntimeError(err));
           } else {
@@ -339,8 +343,7 @@
     return enqueueWrite(async () => {
       const { items } = await loadAll();
       const existingUrls = new Set(items.map((x) => x.url.toLowerCase()));
-      const toAdd = SAMPLE_ITEMS
-        .filter((s) => !existingUrls.has(s.url.toLowerCase()))
+      const toAdd = SAMPLE_ITEMS.filter((s) => !existingUrls.has(s.url.toLowerCase()))
         .map((s) => normalizeItem(Object.assign({}, s, { id: createId() })))
         .filter(Boolean);
       const next = items.concat(toAdd);
@@ -397,13 +400,15 @@
   }
 
   function onChange(callback) {
-    if (!global.chrome || !global.chrome.storage || !global.chrome.storage.onChanged) {
+    if (!global.chrome?.storage?.onChanged) {
       return () => {};
     }
     const listener = (changes, areaName) => {
       if (areaName !== 'local') return;
       if (changes[STORAGE_KEY_ITEMS] || changes[STORAGE_KEY_SETTINGS]) {
-        loadAll().then(callback).catch(() => {});
+        loadAll()
+          .then(callback)
+          .catch(() => {});
       }
     };
     global.chrome.storage.onChanged.addListener(listener);
@@ -415,7 +420,7 @@
   function openLink(item) {
     return new Promise((resolve, reject) => {
       try {
-        if (!global.chrome || !global.chrome.runtime || !global.chrome.runtime.sendMessage) {
+        if (!global.chrome?.runtime?.sendMessage) {
           reject(new Error('扩展通信不可用，请刷新当前网页后重试'));
           return;
         }
@@ -426,15 +431,15 @@
             name: item.name
           },
           (resp) => {
-            const err = global.chrome.runtime && global.chrome.runtime.lastError;
+            const err = global.chrome.runtime?.lastError;
             if (err) {
               reject(formatRuntimeError(err));
               return;
             }
-            if (resp && resp.ok) {
+            if (resp?.ok) {
               resolve(resp);
             } else {
-              reject(new Error((resp && resp.error) || '打开链接失败'));
+              reject(new Error(resp?.error || '打开链接失败'));
             }
           }
         );

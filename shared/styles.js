@@ -1,6 +1,4 @@
-(function (global) {
-  'use strict';
-
+((global) => {
   const PANEL_CSS = `
     :host, .ql-root {
       --ql-bg: rgba(255, 255, 255, 0.96);

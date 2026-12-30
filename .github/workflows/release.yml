@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dev dependencies
+        env:
+          SKIP_INSTALL_SIMPLE_GIT_HOOKS: "1"
+        run: npm ci
+
+      - name: Biome lint & format check
+        run: npm run check
+
+      - name: Run automated tests
+        run: node --test tests/*.test.mjs
+
+      - name: Build Chrome/Edge and Firefox packages
+        run: node scripts/build.mjs
+
+      - name: Verify ZIP archives
+        run: |
+          unzip -t dist/quicklaunch-dock-chrome-edge.zip
+          unzip -t dist/quicklaunch-dock-firefox.zip
+
+      - name: Upload release packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quicklaunch-dock-packages
+          path: |
+            dist/quicklaunch-dock-chrome-edge.zip
+            dist/quicklaunch-dock-firefox.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Download release packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quicklaunch-dock-packages
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          test -f dist/quicklaunch-dock-chrome-edge.zip
+          test -f dist/quicklaunch-dock-firefox.zip
+          (
+            cd dist
+            sha256sum quicklaunch-dock-chrome-edge.zip quicklaunch-dock-firefox.zip > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/quicklaunch-dock-chrome-edge.zip
+            dist/quicklaunch-dock-firefox.zip
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: node scripts/extract-changelog.mjs
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            dist/quicklaunch-dock-chrome-edge.zip
+            dist/quicklaunch-dock-firefox.zip
+            dist/SHA256SUMS.txt
+          body_path: dist/release-notes.md
+          generate_release_notes: false

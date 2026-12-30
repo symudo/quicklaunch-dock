@@ -1,6 +1,4 @@
-(function () {
-  'use strict';
-
+(() => {
   const params = new URLSearchParams(window.location.search);
   const rawUrl = params.get('url') || '';
   const rawName = params.get('name') || '';
@@ -23,17 +21,14 @@
       closed = true;
       window.close();
     };
-    if (window.chrome && window.chrome.runtime && window.chrome.runtime.sendMessage) {
+    if (window.chrome?.runtime?.sendMessage) {
       const timer = setTimeout(fallbackClose, 300);
       try {
-        window.chrome.runtime.sendMessage(
-          { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId },
-          () => {
-            clearTimeout(timer);
-            void window.chrome.runtime.lastError;
-            fallbackClose();
-          }
-        );
+        window.chrome.runtime.sendMessage({ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId }, () => {
+          clearTimeout(timer);
+          void window.chrome.runtime.lastError;
+          fallbackClose();
+        });
         return;
       } catch (_) {
         clearTimeout(timer);
@@ -44,8 +39,8 @@
 
   closeBtn.addEventListener('click', closeAndReturn);
 
-  const protocol = window.QLDock && window.QLDock.protocol;
-  const store = window.QLDock && window.QLDock.store;
+  const protocol = window.QLDock?.protocol;
+  const store = window.QLDock?.store;
   const check = protocol ? protocol.validateUrl(rawUrl) : { valid: false, reason: '校验模块未加载' };
 
   if (!check.valid || check.kind !== 'custom') {
@@ -105,8 +100,7 @@
     }, 950);
   } else {
     // 首次使用此协议：留足时间勾选“始终允许”，并在用户切去外部软件后自动记住并关闭
-    statusEl.textContent =
-      '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开；以后将自动关闭并返回原网页。';
+    statusEl.textContent = '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开；以后将自动关闭并返回原网页。';
     markKnownBtn.style.display = '';
     markKnownBtn.addEventListener('click', async () => {
       clearAutoClose();

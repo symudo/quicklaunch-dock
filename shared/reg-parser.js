@@ -1,6 +1,4 @@
-(function (global) {
-  'use strict';
-
+((global) => {
   const CLASS_PREFIXES = [
     { prefix: 'HKEY_CURRENT_USER\\SOFTWARE\\CLASSES\\', scope: 'HKCU' },
     { prefix: 'HKEY_LOCAL_MACHINE\\SOFTWARE\\CLASSES\\', scope: 'HKLM' },
@@ -56,7 +54,9 @@
   };
 
   function suggestIconForScheme(scheme) {
-    const key = String(scheme || '').trim().toLowerCase();
+    const key = String(scheme || '')
+      .trim()
+      .toLowerCase();
     const emoji = SCHEME_EMOJI_MAP[key];
     if (emoji) {
       return { iconType: 'emoji', iconValue: emoji };
@@ -65,7 +65,7 @@
   }
 
   function getProtocolHelper() {
-    if (global.QLDock && global.QLDock.protocol) {
+    if (global.QLDock?.protocol) {
       return global.QLDock.protocol;
     }
     if (typeof require === 'function') {
@@ -133,7 +133,11 @@
     if (bytes.length < 2) return '';
     const evenLen = bytes.length - (bytes.length % 2);
     const decoded = new TextDecoder('utf-16le').decode(bytes.subarray(0, evenLen));
-    return decoded.replace(/\u0000+$/, '');
+    let end = decoded.length;
+    while (end > 0 && decoded.charCodeAt(end - 1) === 0) {
+      end--;
+    }
+    return decoded.slice(0, end);
   }
 
   function classifySectionPath(secPath) {
@@ -251,7 +255,9 @@
   }
 
   function parseRegText(text) {
-    const normalized = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const normalized = String(text || '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
     const rawLines = normalized.split('\n');
 
     // 合并反斜杠续行（常见于 hex(2): 等多行值）
@@ -282,12 +288,7 @@
 
     for (const line of lines) {
       const t = line.trim();
-      if (
-        !t ||
-        t.startsWith(';') ||
-        /^WINDOWS REGISTRY EDITOR/i.test(t) ||
-        /^REGEDIT4$/i.test(t)
-      ) {
+      if (!t || t.startsWith(';') || /^WINDOWS REGISTRY EDITOR/i.test(t) || /^REGEDIT4$/i.test(t)) {
         continue;
       }
 

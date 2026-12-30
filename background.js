@@ -1,5 +1,3 @@
-'use strict';
-
 const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
 
 const BLOCKED_SCHEMES = new Set([
@@ -15,14 +13,21 @@ const BLOCKED_SCHEMES = new Set([
   'chrome-extension'
 ]);
 
+function hasControlChars(str) {
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) <= 0x1f) return true;
+  }
+  return false;
+}
+
 function classifyUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return { valid: false, error: '无效链接' };
   const trimmed = rawUrl.trim();
-  if (!trimmed || /[\r\n\u0000-\u001f]/.test(trimmed)) {
+  if (!trimmed || hasControlChars(trimmed)) {
     return { valid: false, error: '链接包含非法字符' };
   }
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(trimmed);
-  if (!match || !match[2]) {
+  if (!match?.[2]) {
     return { valid: false, error: '链接缺少有效协议头' };
   }
   const scheme = match[1].toLowerCase();
@@ -72,13 +77,13 @@ function createTab(url, openerTabId) {
 function isSchemeKnown(scheme) {
   return new Promise((resolve) => {
     try {
-      if (!chrome.storage || !chrome.storage.local) {
+      if (!chrome.storage?.local) {
         resolve(false);
         return;
       }
       chrome.storage.local.get([STORAGE_KEY_KNOWN_SCHEMES], (res) => {
-        const map = res && res[STORAGE_KEY_KNOWN_SCHEMES];
-        resolve(Boolean(map && map[scheme]));
+        const map = res?.[STORAGE_KEY_KNOWN_SCHEMES];
+        resolve(Boolean(map?.[scheme]));
       });
     } catch (_) {
       resolve(false);
@@ -111,12 +116,12 @@ function closeLauncherTab(launcherTabId, openerTabId) {
 }
 
 function resolveOpenerTabId(sender) {
-  if (sender && sender.tab && typeof sender.tab.id === 'number' && sender.tab.id >= 0) {
+  if (sender?.tab && typeof sender.tab.id === 'number' && sender.tab.id >= 0) {
     return Promise.resolve(sender.tab.id);
   }
   return new Promise((resolve) => {
     try {
-      if (!chrome.tabs || !chrome.tabs.query) {
+      if (!chrome.tabs?.query) {
         resolve(undefined);
         return;
       }
@@ -132,12 +137,12 @@ function resolveOpenerTabId(sender) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || !message.type) {
+  if (!message?.type) {
     return false;
   }
 
   if (message.type === 'QLDOCK_CLOSE_LAUNCHER') {
-    const launcherTabId = sender && sender.tab ? sender.tab.id : undefined;
+    const launcherTabId = sender?.tab ? sender.tab.id : undefined;
     const openerTabId = typeof message.openerTabId === 'number' ? message.openerTabId : undefined;
     closeLauncherTab(launcherTabId, openerTabId).then((res) => sendResponse(res));
     return true;
@@ -169,7 +174,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (known) {
           qs.set('known', '1');
         }
-        const launchUrl = chrome.runtime.getURL('launcher/launch.html') + '?' + qs.toString();
+        const launchUrl = `${chrome.runtime.getURL('launcher/launch.html')}?${qs.toString()}`;
         return createTab(launchUrl, openerTabId).then(() => ({ ok: true, kind: 'custom' }));
       });
     })

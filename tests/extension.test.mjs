@@ -1,10 +1,10 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
 import { extractVersionNotes } from '../scripts/extract-changelog.mjs';
 
 const require = createRequire(import.meta.url);
@@ -26,7 +26,7 @@ function createMockChrome() {
     runtime: {
       lastError: null,
       getURL(rel) {
-        return 'chrome-extension://mock-ext-id/' + rel.replace(/^\/+/, '');
+        return `chrome-extension://mock-ext-id/${rel.replace(/^\/+/, '')}`;
       },
       sendMessage(msg, cb, senderOverride) {
         let responded = false;
@@ -73,7 +73,7 @@ function createMockChrome() {
           const out = {};
           const list = Array.isArray(keys) ? keys : [keys];
           for (const k of list) {
-            if (Object.prototype.hasOwnProperty.call(storageData, k)) {
+            if (Object.hasOwn(storageData, k)) {
               out[k] = structuredClone(storageData[k]);
             }
           }
@@ -213,7 +213,7 @@ test('store CRUD、排序、设置边界截断、JSON 导出导入与实时同�
   });
 
   // 初始为空
-  let all = await store.loadAll();
+  const all = await store.loadAll();
   assert.equal(all.items.length, 0);
   assert.equal(all.settings.side, 'right');
   assert.equal(all.settings.hoverOpen, true);
@@ -338,11 +338,7 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
 
   // 1.2 中转页发 QLDOCK_CLOSE_LAUNCHER -> 激活原网页 openerTabId 并关闭中转页
   await new Promise((resolve) => {
-    mockChrome.runtime.sendMessage(
-      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
-      resolve,
-      { tab: { id: 202 } }
-    );
+    mockChrome.runtime.sendMessage({ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }, resolve, { tab: { id: 202 } });
   });
   assert.equal(updatedTabs.length, 1);
   assert.equal(updatedTabs[0].tabId, 100);
@@ -408,15 +404,17 @@ function encodeUtf16LeWithBom(text) {
 }
 
 function encodeHexUtf16Z(text) {
-  const buf = Buffer.from(text + '\0', 'utf16le');
-  return Array.from(buf).map((b) => b.toString(16).padStart(2, '0')).join(',');
+  const buf = Buffer.from(`${text}\0`, 'utf16le');
+  return Array.from(buf)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join(',');
 }
 
 test('reg-parser.js：解析 url-protocol-manager 导出的 UTF-16LE BOM .reg 与多种边界场景', async () => {
   const expandCmdHex = encodeHexUtf16Z('"%ProgramFiles%\\MyTool\\MyToolApp.exe" "%1"');
   const half = Math.floor(expandCmdHex.length / 2);
   const commaPos = expandCmdHex.indexOf(',', half);
-  const splitHex = expandCmdHex.slice(0, commaPos + 1) + '\\\r\n  ' + expandCmdHex.slice(commaPos + 1);
+  const splitHex = `${expandCmdHex.slice(0, commaPos + 1)}\\\r\n  ${expandCmdHex.slice(commaPos + 1)}`;
 
   const sampleReg = [
     'Windows Registry Editor Version 5.00',

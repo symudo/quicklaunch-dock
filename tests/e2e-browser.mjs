@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 
 const ROOT = path.resolve(process.cwd());
 const EXT_DIR = path.join(ROOT, 'dist', 'chrome-edge');
 
-const BROWSERS = [
-  { name: 'Edge', exe: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' }
-];
+const BROWSERS = [{ name: 'Edge', exe: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' }];
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -90,7 +88,7 @@ class CDPClient {
       returnByValue: true
     });
     if (res.exceptionDetails) {
-      throw new Error('Page exception: ' + JSON.stringify(res.exceptionDetails));
+      throw new Error(`Page exception: ${JSON.stringify(res.exceptionDetails)}`);
     }
     return res.result ? res.result.value : undefined;
   }
@@ -140,7 +138,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
           const candidateId = m[1];
           const probeUrl = `chrome-extension://${candidateId}/popup/popup.html`;
           try {
-            const tab = await fetchJson(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(probeUrl)}`, { method: 'PUT' });
+            const tab = await fetchJson(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(probeUrl)}`, {
+              method: 'PUT'
+            });
             await sleep(250);
             const curTargets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
             const found = curTargets.find((t) => t.id === tab.id && t.title === 'QuickLaunch Dock');
@@ -167,7 +167,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
     // 1. 验证 Content Script Shadow DOM 成功挂载
     let mounted = false;
     for (let i = 0; i < 20; i++) {
-      mounted = await pageCdp.eval(`Boolean(document.getElementById('qldock-extension-host')?.shadowRoot?.querySelector('.ql-dock-wrap'))`);
+      mounted = await pageCdp.eval(
+        `Boolean(document.getElementById('qldock-extension-host')?.shadowRoot?.querySelector('.ql-dock-wrap'))`
+      );
       if (mounted) break;
       await sleep(200);
     }
@@ -194,9 +196,17 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight };
       })()
     `);
-    assert.ok(drawerRect.top >= 0 && drawerRect.bottom <= drawerRect.vh, `[${browser.name}] 抽屉垂直超出视口: ${JSON.stringify(drawerRect)}`);
-    assert.ok(drawerRect.left >= 0 && drawerRect.right <= drawerRect.vw, `[${browser.name}] 抽屉水平超出视口: ${JSON.stringify(drawerRect)}`);
-    console.log(`[E2E:${browser.name}] ✓ 鼠标悬停自动滑出面板生效，抽屉坐标完全位于视口内 (top=${Math.round(drawerRect.top)}, bottom=${Math.round(drawerRect.bottom)}, vh=${drawerRect.vh})`);
+    assert.ok(
+      drawerRect.top >= 0 && drawerRect.bottom <= drawerRect.vh,
+      `[${browser.name}] 抽屉垂直超出视口: ${JSON.stringify(drawerRect)}`
+    );
+    assert.ok(
+      drawerRect.left >= 0 && drawerRect.right <= drawerRect.vw,
+      `[${browser.name}] 抽屉水平超出视口: ${JSON.stringify(drawerRect)}`
+    );
+    console.log(
+      `[E2E:${browser.name}] ✓ 鼠标悬停自动滑出面板生效，抽屉坐标完全位于视口内 (top=${Math.round(drawerRect.top)}, bottom=${Math.round(drawerRect.bottom)}, vh=${drawerRect.vh})`
+    );
 
     // 3. 验证通过面板新增自定义协议项（同时测试编辑态防误关锁定）
     await pageCdp.eval(`
@@ -332,7 +342,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
     console.log(`[E2E:${browser.name}] ✓ UTF-16LE .reg 自动 Emoji 匹配、URL 微调与批量导入成功 (总数=4)`);
 
     // 3.1.2 验证默认「原页静默直连」模式 + 搜索回车启动后自动清空搜索词并平滑收起抽屉
-    const pagesBeforeDirect = (await fetchJson(`http://127.0.0.1:${debugPort}/json/list`)).filter((t) => t.type === 'page').length;
+    const pagesBeforeDirect = (await fetchJson(`http://127.0.0.1:${debugPort}/json/list`)).filter(
+      (t) => t.type === 'page'
+    ).length;
     await pageCdp.eval(`
       (() => {
         const sr = document.getElementById('qldock-extension-host').shadowRoot;
@@ -344,7 +356,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
       })()
     `);
     await sleep(600);
-    const pagesAfterDirect = (await fetchJson(`http://127.0.0.1:${debugPort}/json/list`)).filter((t) => t.type === 'page').length;
+    const pagesAfterDirect = (await fetchJson(`http://127.0.0.1:${debugPort}/json/list`)).filter(
+      (t) => t.type === 'page'
+    ).length;
     const directCheck = await pageCdp.eval(`
       (() => {
         const sr = document.getElementById('qldock-extension-host').shadowRoot;
@@ -388,7 +402,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
 
     // 3.2 验证独立标签页管理视图（?tab=1&view=settings）正常加载
     const tabUrl = `chrome-extension://${extId}/popup/popup.html?tab=1&view=settings`;
-    const tabRes = await fetchJson(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(tabUrl)}`, { method: 'PUT' });
+    const tabRes = await fetchJson(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(tabUrl)}`, {
+      method: 'PUT'
+    });
     await sleep(300);
     await fetch(`http://127.0.0.1:${debugPort}/json/close/${tabRes.id}`, { method: 'PUT' }).catch(() => {});
     console.log(`[E2E:${browser.name}] ✓ 独立标签页管理视图 (?tab=1) 加载正常`);

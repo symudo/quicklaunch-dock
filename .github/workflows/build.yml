@@ -2,27 +2,43 @@ name: Test & Build Extension
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '22'
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dev dependencies
+        env:
+          SKIP_INSTALL_SIMPLE_GIT_HOOKS: "1"
+        run: npm ci
+
+      - name: Biome lint & format check
+        run: npm run check
 
       - name: Run automated tests
         run: node --test tests/*.test.mjs
@@ -36,23 +52,10 @@ jobs:
           unzip -t dist/quicklaunch-dock-firefox.zip
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quicklaunch-dock-packages
           path: |
             dist/quicklaunch-dock-chrome-edge.zip
             dist/quicklaunch-dock-firefox.zip
-
-      - name: Extract release notes from CHANGELOG.md
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: node scripts/extract-changelog.mjs "${{ github.ref_name }}" dist/release-notes.md
-
-      - name: Publish GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/quicklaunch-dock-chrome-edge.zip
-            dist/quicklaunch-dock-firefox.zip
-          body_path: dist/release-notes.md
-          generate_release_notes: false
+          if-no-files-found: error
