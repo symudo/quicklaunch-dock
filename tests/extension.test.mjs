@@ -512,3 +512,448 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
 });
+
+function createMinimalDom(hostname = 'example.com') {
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  function addToMap(map, type, fn) {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  }
+
+  class MockClassList {
+    constructor(el) {
+      this.el = el;
+      this.set = new Set();
+    }
+    _syncFromString(str) {
+      this.set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+    _syncToString() {
+      this.el._className = Array.from(this.set).join(' ');
+    }
+    add(...cls) {
+      for (const c of cls) if (c) this.set.add(c);
+      this._syncToString();
+    }
+    remove(...cls) {
+      for (const c of cls) this.set.delete(c);
+      this._syncToString();
+    }
+    toggle(c, force) {
+      const next = force !== undefined ? Boolean(force) : !this.set.has(c);
+      if (next) this.set.add(c);
+      else this.set.delete(c);
+      this._syncToString();
+      return next;
+    }
+    contains(c) {
+      return this.set.has(c);
+    }
+  }
+
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.id = '';
+      this._className = '';
+      this.classList = new MockClassList(this);
+      this.style = {};
+      this.attributes = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this.listeners = new Map();
+      this.shadowRoot = null;
+      this._textContent = '';
+      this.value = '';
+      this.title = '';
+      this.offsetHeight = 300;
+    }
+    get className() {
+      return this._className;
+    }
+    set className(val) {
+      this._className = String(val || '');
+      this.classList._syncFromString(this._className);
+    }
+    get textContent() {
+      return this._textContent;
+    }
+    set textContent(val) {
+      this._textContent = String(val ?? '');
+      if (this._textContent === '') {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+      }
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    attachShadow() {
+      this.shadowRoot = new MockElement('#shadow-root');
+      return this.shadowRoot;
+    }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.tagName === '#DOCUMENT-FRAGMENT') {
+        const kids = child.children.slice();
+        child.children = [];
+        for (const k of kids) this.appendChild(k);
+        return child;
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener(type, fn) {
+      addToMap(this.listeners, type, fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+    dispatchEvent(ev) {
+      const list = (this.listeners.get(ev.type) || []).slice();
+      for (const fn of list) fn(ev);
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+    querySelectorAll(selector) {
+      const results = [];
+      const cls = selector.startsWith('.') ? selector.slice(1) : null;
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (cls && c.classList.contains(cls)) results.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return results;
+    }
+    focus() {}
+    blur() {}
+    click() {
+      this.dispatchEvent({ type: 'click', button: 0, stopPropagation() {}, preventDefault() {} });
+    }
+  }
+
+  const documentElement = new MockElement('html');
+  const body = new MockElement('body');
+  documentElement.appendChild(body);
+
+  const document = {
+    documentElement,
+    body,
+    fullscreenElement: null,
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    createDocumentFragment() {
+      return new MockElement('#document-fragment');
+    },
+    getElementById(id) {
+      const find = (node) => {
+        if (node.id === id) return node;
+        for (const c of node.children) {
+          const hit = find(c);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return find(documentElement);
+    },
+    addEventListener(type, fn) {
+      addToMap(docListeners, type, fn);
+    },
+    removeEventListener() {}
+  };
+
+  const windowObj = {
+    document,
+    location: { hostname },
+    innerHeight: 900,
+    addEventListener(type, fn) {
+      addToMap(winListeners, type, fn);
+    },
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout
+  };
+  windowObj.top = windowObj;
+  windowObj.self = windowObj;
+  windowObj.window = windowObj;
+
+  return { windowObj, document };
+}
+
+test('store.loadSettings 与 onChange：直接解析变更载荷且不触发全量 storage.get', async () => {
+  const { mockChrome } = createMockChrome();
+  const getCalls = [];
+  const origGet = mockChrome.storage.local.get.bind(mockChrome.storage.local);
+  mockChrome.storage.local.get = (keys, cb) => {
+    getCalls.push(Array.isArray(keys) ? keys.slice() : [keys]);
+    return origGet(keys, cb);
+  };
+  globalThis.chrome = mockChrome;
+
+  // loadSettings 只读取 settings key，不读取 items key
+  const settings = await store.loadSettings();
+  assert.equal(settings.side, 'right');
+  assert.deepEqual(getCalls, [[store.STORAGE_KEY_SETTINGS]]);
+
+  // 订阅 settings-only 监听器与通用监听器
+  const settingsEvents = [];
+  const allEvents = [];
+  const unsubSettings = store.onChange(
+    (change) => {
+      settingsEvents.push({
+        itemsChanged: change.itemsChanged,
+        settingsChanged: change.settingsChanged,
+        theme: change.settings.theme
+      });
+    },
+    { items: false, settings: true }
+  );
+  const unsubAll = store.onChange((change) => {
+    allEvents.push(change);
+  });
+
+  // 先预置一条数据并重置 getCalls 计数
+  await store.addItem({ name: 'VS Code', url: 'vscode://', iconType: 'auto' });
+  assert.equal(settingsEvents.length, 0, 'items 变更不应触发 settings-only 监听器');
+  assert.equal(allEvents.length, 1);
+  assert.equal(allEvents[0].itemsChanged, true);
+  assert.equal(allEvents[0].settingsChanged, false);
+
+  // 直接触发 storage.local.set 模拟外部标签页更新设置：onChange 不应发起任何 storage.local.get
+  getCalls.length = 0;
+  await new Promise((resolve) => {
+    mockChrome.storage.local.set(
+      { [store.STORAGE_KEY_SETTINGS]: Object.assign({}, store.DEFAULT_SETTINGS, { theme: 'dark', topPercent: 60 }) },
+      resolve
+    );
+  });
+  assert.equal(getCalls.length, 0, 'onChange 应直接使用 changes.newValue，不应调用 loadAll/storage.get');
+  assert.equal(settingsEvents.length, 1);
+  assert.equal(settingsEvents[0].theme, 'dark');
+  assert.equal(allEvents.length, 2);
+  assert.equal(allEvents[1].itemsChanged, false);
+  assert.equal(allEvents[1].settingsChanged, true);
+  assert.equal(allEvents[1].settings.topPercent, 60);
+
+  unsubSettings();
+  unsubAll();
+});
+
+test('content/dock.js 懒挂载：隐藏域名不注入 DOM，普通页面仅挂拉手且展开时才 mountPanel', async () => {
+  const dockCode = fs.readFileSync(path.join(ROOT, 'content/dock.js'), 'utf8');
+
+  // 场景 A：当前域名在 hiddenHosts 中 -> 不注入 host、不加载 items、不调用 mountPanel
+  {
+    const { mockChrome, storageData } = createMockChrome();
+    storageData[store.STORAGE_KEY_SETTINGS] = Object.assign({}, store.DEFAULT_SETTINGS, {
+      hiddenHosts: ['hidden.example']
+    });
+    storageData[store.STORAGE_KEY_ITEMS] = [
+      { id: '1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }
+    ];
+    const getCalls = [];
+    const origGet = mockChrome.storage.local.get.bind(mockChrome.storage.local);
+    mockChrome.storage.local.get = (keys, cb) => {
+      getCalls.push(Array.isArray(keys) ? keys.slice() : [keys]);
+      return origGet(keys, cb);
+    };
+    globalThis.chrome = mockChrome;
+
+    const { windowObj, document } = createMinimalDom('hidden.example');
+    let mountCount = 0;
+    windowObj.QLDock = {
+      store,
+      PANEL_CSS: '.ql-dock-wrap {}',
+      mountPanel() {
+        mountCount++;
+        return { handleEscape: () => false, onOpen() {} };
+      }
+    };
+
+    vm.runInNewContext(dockCode, windowObj);
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_SETTINGS]], '初始化只应读取轻量设置');
+    assert.equal(document.getElementById('qldock-extension-host'), null, '隐藏域名不应注入 Shadow DOM host');
+    assert.equal(mountCount, 0, '隐藏域名不应挂载面板');
+
+    // 从设置中取消隐藏该域名 -> 此时挂载拉手，但仍不挂载完整面板
+    await store.toggleHiddenHost('hidden.example', false);
+    assert.ok(document.getElementById('qldock-extension-host'), '取消隐藏后应动态挂载拉手 host');
+    assert.equal(mountCount, 0, '仅取消隐藏未展开时仍不应挂载完整面板');
+  }
+
+  // 场景 B：普通域名 -> 仅挂拉手，首次点击展开时才 mountPanel，再次展开触发 onOpen
+  {
+    const { mockChrome, storageData } = createMockChrome();
+    storageData[store.STORAGE_KEY_ITEMS] = [
+      { id: '1', name: 'Obsidian', url: 'obsidian://', iconType: 'auto', iconValue: '' }
+    ];
+    const getCalls = [];
+    const origGet = mockChrome.storage.local.get.bind(mockChrome.storage.local);
+    mockChrome.storage.local.get = (keys, cb) => {
+      getCalls.push(Array.isArray(keys) ? keys.slice() : [keys]);
+      return origGet(keys, cb);
+    };
+    globalThis.chrome = mockChrome;
+
+    const { windowObj, document } = createMinimalDom('normal.example');
+    let mountCount = 0;
+    let onOpenCount = 0;
+    windowObj.QLDock = {
+      store,
+      PANEL_CSS: '.ql-dock-wrap {}',
+      mountPanel(_drawer, opts) {
+        mountCount++;
+        assert.equal(opts.mode, 'dock');
+        assert.equal(typeof opts.isOpen, 'function');
+        assert.equal(opts.isOpen(), true);
+        return {
+          handleEscape: () => false,
+          onOpen() {
+            onOpenCount++;
+          }
+        };
+      }
+    };
+
+    vm.runInNewContext(dockCode, windowObj);
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_SETTINGS]], '普通页面未展开时不应读取 items');
+    const host = document.getElementById('qldock-extension-host');
+    assert.ok(host, '普通页面应挂载轻量拉手 host');
+    assert.equal(mountCount, 0, '未展开前不应调用 mountPanel');
+
+    // 点击拉手展开
+    const handleHit = host.shadowRoot.querySelector('.ql-handle-hit');
+    handleHit.click();
+    assert.equal(mountCount, 1, '首次展开应懒挂载面板');
+    assert.equal(onOpenCount, 0);
+
+    // 再次点击收起，然后重新展开 -> 复用已有面板并调用 onOpen
+    handleHit.click();
+    handleHit.click();
+    assert.equal(mountCount, 1, '重复展开不应重复 mountPanel');
+    assert.equal(onOpenCount, 1, '再次展开应调用 panelApi.onOpen 刷新挂起变更');
+  }
+});
+
+test('panel.js onChange：无关设置变更与抽屉收起时不重建列表 DOM，重新展开后刷新', async () => {
+  const { mockChrome, storageData } = createMockChrome();
+  storageData[store.STORAGE_KEY_ITEMS] = [
+    { id: 'item_1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }
+  ];
+  globalThis.chrome = mockChrome;
+
+  const { windowObj, document } = createMinimalDom('panel.example');
+  const panelCode = fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8');
+  windowObj.QLDock = { store, protocol, regParser };
+  windowObj.chrome = mockChrome;
+  vm.runInNewContext(panelCode, windowObj);
+
+  let drawerOpen = true;
+  const container = document.createElement('div');
+  const panelApi = windowObj.QLDock.mountPanel(container, {
+    mode: 'dock',
+    currentHostname: 'panel.example',
+    isOpen: () => drawerOpen
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const initialCards = container.querySelectorAll('.ql-card');
+  assert.equal(initialCards.length, 1);
+  const firstCardRef = initialCards[0];
+
+  // 1. 修改与列表渲染无关的设置（topPercent / theme / side）-> 不重建列表 DOM
+  await store.saveSettings({ topPercent: 72, theme: 'dark', side: 'left', hoverOpen: false });
+  await new Promise((r) => setTimeout(r, 10));
+  const cardsAfterUnrelatedSettings = container.querySelectorAll('.ql-card');
+  assert.equal(cardsAfterUnrelatedSettings.length, 1);
+  assert.strictEqual(cardsAfterUnrelatedSettings[0], firstCardRef, '无关设置变更不应重建卡片 DOM');
+
+  // 2. 收起抽屉后外部新增快捷方式 -> 收起期间不重建 DOM
+  drawerOpen = false;
+  await store.addItem({ name: 'Obsidian', url: 'obsidian://', iconType: 'auto' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(container.querySelectorAll('.ql-card').length, 1, '抽屉收起时不应重建列表 DOM');
+  assert.strictEqual(container.querySelectorAll('.ql-card')[0], firstCardRef);
+
+  // 3. 重新展开抽屉并调用 onOpen() -> 立即刷新出新增项
+  drawerOpen = true;
+  panelApi.onOpen();
+  assert.equal(container.querySelectorAll('.ql-card').length, 2, '抽屉重新展开后应刷新挂起的列表变更');
+
+  panelApi.destroy();
+});
+
+test('reg-parser.js：忽略子键与无关值行跳过 parseValueLine / UTF-16LE 解码', () => {
+  const validCmdHex = encodeHexUtf16Z('"C:\\Apps\\Code\\Code.exe" "%1"');
+  const ignoredHex = encodeHexUtf16Z('"C:\\Ignored\\ShouldNotDecode.exe" "%1"');
+  const half = Math.floor(ignoredHex.length / 2);
+  const commaPos = ignoredHex.indexOf(',', half);
+  const splitIgnoredHex = ignoredHex.slice(0, commaPos + 1) + '\\\r\n  ' + ignoredHex.slice(commaPos + 1);
+
+  const regText = [
+    'Windows Registry Editor Version 5.00',
+    '',
+    '[HKEY_CLASSES_ROOT\\mycode]',
+    '@="URL:MyCode Protocol"',
+    '"URL Protocol"=""',
+    `"FriendlyTypeName"=hex(2):${splitIgnoredHex}`,
+    '',
+    '[HKEY_CLASSES_ROOT\\mycode\\DefaultIcon]',
+    `@=hex(2):${splitIgnoredHex}`,
+    '"Extra"="escaped\\\\value\\"here"',
+    '',
+    '[HKEY_CLASSES_ROOT\\mycode\\shell\\open\\ddeexec]',
+    `@=hex(2):${splitIgnoredHex}`,
+    '',
+    '[HKEY_CLASSES_ROOT\\mycode\\shell\\open\\command]',
+    '"DelegateExecute"="{1234-5678}"',
+    `@=hex(2):${validCmdHex}`,
+    '',
+    '[HKEY_CLASSES_ROOT\\notaproto]',
+    '@="Plain Class"',
+    '[HKEY_CLASSES_ROOT\\notaproto\\DefaultIcon]',
+    `@=hex(2):${splitIgnoredHex}`
+  ].join('\r\n');
+
+  let decodeCalls = 0;
+  const origDecode = TextDecoder.prototype.decode;
+  TextDecoder.prototype.decode = function (...args) {
+    decodeCalls++;
+    return origDecode.apply(this, args);
+  };
+  let parsed;
+  try {
+    parsed = regParser.parseRegText(regText);
+  } finally {
+    TextDecoder.prototype.decode = origDecode;
+  }
+
+  assert.equal(decodeCalls, 1, '只应对有效 shell\\open\\command 的 hex(2) 调用一次 UTF-16LE 解码');
+  assert.equal(parsed.protocols.length, 1);
+  assert.equal(parsed.protocols[0].name, 'MyCode');
+  assert.equal(parsed.protocols[0].command, '"C:\\Apps\\Code\\Code.exe" "%1"');
+  assert.equal(parsed.skippedKeys, 2, 'notaproto 及其 DefaultIcon 子键应仍计入 skippedKeys');
+});

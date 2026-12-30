@@ -78,7 +78,7 @@
 
     let state = {
       items: [],
-      settings: Object.assign({}, store.DEFAULT_SETTINGS),
+      settings: Object.assign({}, store.DEFAULT_SETTINGS, opts.initialSettings || {}),
       view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
       editingId: null,
       confirmDelete: false,
@@ -1491,10 +1491,64 @@
       }
     }
 
-    const unsubscribe = store.onChange((data) => {
-      state.items = data.items;
-      state.settings = data.settings;
-      notifySettings();
+    let pendingItemsGetter = null;
+    let needsListRefresh = false;
+
+    function isDrawerOpen() {
+      if (mode !== 'dock') return true;
+      if (typeof opts.isOpen === 'function') {
+        return Boolean(opts.isOpen());
+      }
+      return true;
+    }
+
+    function flushPendingUpdates() {
+      if (pendingItemsGetter) {
+        state.items = pendingItemsGetter();
+        pendingItemsGetter = null;
+        needsListRefresh = true;
+      }
+      if (needsListRefresh) {
+        needsListRefresh = false;
+        if (state.view === 'list') {
+          refreshListInPlace();
+        }
+      }
+    }
+
+    const unsubscribe = store.onChange((change) => {
+      if (!change) return;
+      const openNow = isDrawerOpen();
+      let shouldRefreshList = false;
+
+      if (change.settingsChanged) {
+        const prevLayout = state.settings.layout;
+        const nextSettings = change.settings;
+        state.settings = nextSettings;
+        if (mode !== 'dock' || openNow) {
+          notifySettings();
+        }
+        if (nextSettings.layout !== prevLayout) {
+          shouldRefreshList = true;
+        }
+      }
+
+      if (change.itemsChanged) {
+        if (!openNow) {
+          pendingItemsGetter = () => change.items;
+          needsListRefresh = true;
+          return;
+        }
+        pendingItemsGetter = null;
+        state.items = change.items;
+        shouldRefreshList = true;
+      }
+
+      if (!shouldRefreshList) return;
+      if (!openNow) {
+        needsListRefresh = true;
+        return;
+      }
       if (state.view === 'list') {
         refreshListInPlace();
       }
@@ -1504,6 +1558,9 @@
 
     return {
       handleEscape,
+      onOpen() {
+        flushPendingUpdates();
+      },
       destroy() {
         unsubscribe();
         panel.removeEventListener('keydown', onPanelKeydown);

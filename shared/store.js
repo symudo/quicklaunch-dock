@@ -175,6 +175,17 @@
     });
   }
 
+  async function loadItems() {
+    const data = await storageGet([STORAGE_KEY_ITEMS]);
+    const rawItems = Array.isArray(data[STORAGE_KEY_ITEMS]) ? data[STORAGE_KEY_ITEMS] : [];
+    return rawItems.map(normalizeItem).filter(Boolean);
+  }
+
+  async function loadSettings() {
+    const data = await storageGet([STORAGE_KEY_SETTINGS]);
+    return normalizeSettings(data[STORAGE_KEY_SETTINGS]);
+  }
+
   async function loadAll() {
     const data = await storageGet([STORAGE_KEY_ITEMS, STORAGE_KEY_SETTINGS]);
     const rawItems = Array.isArray(data[STORAGE_KEY_ITEMS]) ? data[STORAGE_KEY_ITEMS] : [];
@@ -203,7 +214,7 @@
 
   function saveSettings(partial) {
     return enqueueWrite(async () => {
-      const current = (await loadAll()).settings;
+      const current = await loadSettings();
       const next = normalizeSettings(Object.assign({}, current, partial));
       await storageSet({ [STORAGE_KEY_SETTINGS]: next });
       return next;
@@ -296,7 +307,7 @@
   function toggleHiddenHost(hostname, forceHidden) {
     return enqueueWrite(async () => {
       const clean = normalizeHost(hostname);
-      const current = (await loadAll()).settings;
+      const current = await loadSettings();
       if (!clean) return current;
       const set = new Set(current.hiddenHosts || []);
       const shouldHide = typeof forceHidden === 'boolean' ? forceHidden : !set.has(clean);
@@ -396,15 +407,79 @@
     });
   }
 
-  function onChange(callback) {
+  function onChange(callback, options) {
     if (!global.chrome || !global.chrome.storage || !global.chrome.storage.onChanged) {
       return () => {};
     }
+    const opts = options && typeof options === 'object' ? options : {};
+    const watchItems = opts.items !== false;
+    const watchSettings = opts.settings !== false;
     const listener = (changes, areaName) => {
-      if (areaName !== 'local') return;
-      if (changes[STORAGE_KEY_ITEMS] || changes[STORAGE_KEY_SETTINGS]) {
-        loadAll().then(callback).catch(() => {});
+      if (areaName !== 'local' || !changes) return;
+      const itemsChange =
+        watchItems && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_ITEMS)
+          ? changes[STORAGE_KEY_ITEMS]
+          : null;
+      const settingsChange =
+        watchSettings && Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS)
+          ? changes[STORAGE_KEY_SETTINGS]
+          : null;
+      if (!itemsChange && !settingsChange) return;
+
+      let cachedItems;
+      let hasCachedItems = false;
+      let cachedSettings;
+      let hasCachedSettings = false;
+      let cachedOldSettings;
+      let hasCachedOldSettings = false;
+
+      const payload = {
+        itemsChanged: Boolean(itemsChange),
+        settingsChanged: Boolean(settingsChange)
+      };
+
+      if (itemsChange) {
+        Object.defineProperty(payload, 'items', {
+          enumerable: true,
+          get() {
+            if (!hasCachedItems) {
+              const rawItems = Array.isArray(itemsChange.newValue) ? itemsChange.newValue : [];
+              cachedItems = rawItems.map(normalizeItem).filter(Boolean);
+              hasCachedItems = true;
+            }
+            return cachedItems;
+          }
+        });
       }
+
+      if (settingsChange) {
+        Object.defineProperty(payload, 'settings', {
+          enumerable: true,
+          get() {
+            if (!hasCachedSettings) {
+              cachedSettings = normalizeSettings(settingsChange.newValue);
+              hasCachedSettings = true;
+            }
+            return cachedSettings;
+          }
+        });
+        if (settingsChange.oldValue !== undefined) {
+          Object.defineProperty(payload, 'oldSettings', {
+            enumerable: true,
+            get() {
+              if (!hasCachedOldSettings) {
+                cachedOldSettings = normalizeSettings(settingsChange.oldValue);
+                hasCachedOldSettings = true;
+              }
+              return cachedOldSettings;
+            }
+          });
+        }
+      }
+
+      try {
+        callback(payload);
+      } catch (_) {}
     };
     global.chrome.storage.onChanged.addListener(listener);
     return () => {
@@ -453,6 +528,8 @@
     normalizeItem,
     normalizeSettings,
     isHostHidden,
+    loadItems,
+    loadSettings,
     loadAll,
     saveItems,
     saveSettings,
