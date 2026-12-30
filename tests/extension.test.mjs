@@ -1253,3 +1253,579 @@ test('panel.js mountPanel 选择性刷新：非 layout 设置变更不重建列�
 
   mounted.destroy();
 });
+
+function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, deferInitialGet = false, mountPanelSpy = null } = {}) {
+  const storageData = structuredClone(initialStorage);
+  const storageReads = [];
+  const changeListeners = [];
+  const pendingGets = [];
+
+  class FakeClassList {
+    constructor() {
+      this._set = new Set();
+    }
+    add(...names) {
+      for (const n of names) if (n) this._set.add(n);
+    }
+    remove(...names) {
+      for (const n of names) this._set.delete(n);
+    }
+    toggle(name, force) {
+      if (force === undefined) {
+        if (this._set.has(name)) {
+          this._set.delete(name);
+          return false;
+        }
+        this._set.add(name);
+        return true;
+      }
+      if (force) {
+        this._set.add(name);
+        return true;
+      }
+      this._set.delete(name);
+      return false;
+    }
+    contains(name) {
+      return this._set.has(name);
+    }
+  }
+
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = String(tag || 'div').toUpperCase();
+      this.id = '';
+      this._className = '';
+      this.classList = new FakeClassList();
+      this.style = { cssText: '', display: '', top: '', bottom: '' };
+      this.attributes = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this.listeners = new Map();
+      this._textContent = '';
+      this.shadowRoot = null;
+      this.offsetHeightReads = 0;
+      this.mockOffsetHeight = 0;
+    }
+    get className() {
+      return this._className;
+    }
+    set className(v) {
+      this._className = String(v || '');
+      this.classList = new FakeClassList();
+      for (const part of this._className.split(/\s+/)) {
+        if (part) this.classList.add(part);
+      }
+    }
+    get textContent() {
+      return this._textContent;
+    }
+    set textContent(v) {
+      this._textContent = String(v ?? '');
+      if (this._textContent === '') {
+        this.children = [];
+      }
+    }
+    get offsetHeight() {
+      this.offsetHeightReads += 1;
+      return this.mockOffsetHeight;
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    appendChild(child) {
+      if (child && child.isFragment) {
+        for (const c of child.children) {
+          c.parentNode = this;
+          this.children.push(c);
+        }
+        child.children = [];
+        return child;
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      }
+    }
+    attachShadow() {
+      this.shadowRoot = new FakeElement('#shadow-root');
+      return this.shadowRoot;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const arr = this.listeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+    dispatchEvent(ev) {
+      const arr = this.listeners.get(ev.type) || [];
+      for (const fn of arr.slice()) fn(ev);
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+    querySelectorAll(sel) {
+      const res = [];
+      const cls = sel.startsWith('.') ? sel.slice(1) : null;
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (cls && c.classList.contains(cls)) res.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return res;
+    }
+  }
+
+  const docEl = new FakeElement('html');
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  const mockDocument = {
+    documentElement: docEl,
+    body: docEl,
+    fullscreenElement: null,
+    webkitFullscreenElement: null,
+    createElement(tag) {
+      return new FakeElement(tag);
+    },
+    createDocumentFragment() {
+      const frag = new FakeElement('#document-fragment');
+      frag.isFragment = true;
+      return frag;
+    },
+    getElementById(id) {
+      return docEl.children.find((c) => c.id === id) || null;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = docListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    }
+  };
+
+  let firstGetDeferred = deferInitialGet;
+  const mockChrome = {
+    runtime: { lastError: null },
+    storage: {
+      local: {
+        get(keys, cb) {
+          const list = Array.isArray(keys) ? keys : [keys];
+          storageReads.push(Array.from(list));
+          const out = {};
+          for (const k of list) {
+            if (Object.prototype.hasOwnProperty.call(storageData, k)) {
+              out[k] = structuredClone(storageData[k]);
+            }
+          }
+          if (firstGetDeferred) {
+            firstGetDeferred = false;
+            pendingGets.push(() => cb(out));
+          } else {
+            queueMicrotask(() => cb(out));
+          }
+        },
+        set(payload, cb) {
+          const changes = {};
+          for (const [k, v] of Object.entries(payload)) {
+            changes[k] = { oldValue: storageData[k], newValue: structuredClone(v) };
+            storageData[k] = structuredClone(v);
+          }
+          if (cb) queueMicrotask(cb);
+          for (const fn of changeListeners.slice()) {
+            fn(changes, 'local');
+          }
+        }
+      },
+      onChanged: {
+        addListener(fn) {
+          changeListeners.push(fn);
+        },
+        removeListener(fn) {
+          const idx = changeListeners.indexOf(fn);
+          if (idx >= 0) changeListeners.splice(idx, 1);
+        }
+      }
+    }
+  };
+
+  const sandbox = {
+    document: mockDocument,
+    chrome: mockChrome,
+    innerHeight: 800,
+    innerWidth: 1280,
+    location: { hostname },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    dispatchWindowEvent(ev) {
+      const arr = winListeners.get(ev.type) || [];
+      for (const fn of arr.slice()) fn(ev);
+    },
+    URL,
+    Intl,
+    Set,
+    Map,
+    Promise,
+    Error,
+    Array,
+    Object,
+    Number,
+    Boolean,
+    String,
+    Math,
+    Date,
+    JSON,
+    RegExp,
+    setTimeout,
+    clearTimeout,
+    console
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  sandbox.self = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    vm.runInContext(code, ctx, { filename: rel });
+  }
+
+  let mountPanelCalls = 0;
+  const origMountPanel = sandbox.QLDock.mountPanel;
+  sandbox.QLDock.mountPanel = function (container, options) {
+    mountPanelCalls += 1;
+    if (mountPanelSpy) {
+      return mountPanelSpy(container, options, origMountPanel);
+    }
+    return origMountPanel(container, options);
+  };
+
+  const dockCode = fs.readFileSync(path.join(ROOT, 'content/dock.js'), 'utf8');
+  vm.runInContext(dockCode, ctx, { filename: 'content/dock.js' });
+
+  const host = docEl.children.find((c) => c.id === 'qldock-extension-host');
+  const shadow = host.shadowRoot;
+  const wrap = shadow.querySelector('.ql-dock-wrap');
+  const handleHit = shadow.querySelector('.ql-handle-hit');
+  const drawer = shadow.querySelector('.ql-dock-drawer');
+
+  return {
+    sandbox,
+    mockChrome,
+    storageData,
+    storageReads,
+    changeListeners,
+    pendingGets,
+    host,
+    shadow,
+    wrap,
+    handleHit,
+    drawer,
+    getMountPanelCalls: () => mountPanelCalls,
+    flushInitialGet() {
+      while (pendingGets.length > 0) pendingGets.shift()();
+    },
+    async settle(ms = 20) {
+      await new Promise((r) => setTimeout(r, ms));
+    }
+  };
+}
+
+test('store.loadSettings 与 store.onSettingsChange 仅读取 qldock_settings_v1', async () => {
+  const { mockChrome, storageData } = createMockChrome();
+  storageData[store.STORAGE_KEY_ITEMS] = [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }];
+  storageData[store.STORAGE_KEY_SETTINGS] = { side: 'left', topPercent: 30, theme: 'dark', hoverOpen: false, hiddenHosts: ['blocked.test'] };
+
+  const readKeys = [];
+  const origGet = mockChrome.storage.local.get;
+  mockChrome.storage.local.get = (keys, cb) => {
+    readKeys.push(Array.isArray(keys) ? keys.slice() : [keys]);
+    return origGet(keys, cb);
+  };
+  globalThis.chrome = mockChrome;
+
+  const settings = await store.loadSettings();
+  assert.equal(settings.side, 'left');
+  assert.equal(settings.topPercent, 30);
+  assert.equal(settings.theme, 'dark');
+  assert.equal(settings.hoverOpen, false);
+  assert.deepEqual(readKeys, [[store.STORAGE_KEY_SETTINGS]]);
+
+  const received = [];
+  const unsub = store.onSettingsChange((s) => received.push(s));
+
+  // 仅更新 items 不应触发 onSettingsChange 或读取 storage
+  readKeys.length = 0;
+  await new Promise((resolve) => mockChrome.storage.local.set({ [store.STORAGE_KEY_ITEMS]: [] }, resolve));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(received.length, 0);
+  assert.equal(readKeys.length, 0);
+
+  // 更新 settings 应仅读取 qldock_settings_v1 并触发回调
+  await store.saveSettings({ side: 'right', theme: 'light' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(received.length, 1);
+  assert.equal(received[0].side, 'right');
+  assert.equal(received[0].theme, 'light');
+  assert.ok(readKeys.every((keys) => keys.length === 1 && keys[0] === store.STORAGE_KEY_SETTINGS));
+
+  unsub();
+});
+
+test('content/dock.js 懒挂载：正常页面仅读 settings，首次悬停/点击才挂载 panel 并重算高度', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    deferInitialGet: true,
+    initialStorage: {
+      qldock_items_v1: [
+        { id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' },
+        { id: '2', name: 'Obsidian', url: 'obsidian://', iconType: 'emoji', iconValue: '📝' }
+      ],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 75,
+        hoverOpen: true,
+        theme: 'light',
+        hiddenHosts: []
+      }
+    }
+  });
+
+  // 初始 loadSettings 完成前 host 必须隐藏，防止黑名单站点闪烁
+  assert.equal(harness.host.style.display, 'none');
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.equal(harness.drawer.children.length, 0);
+
+  harness.flushInitialGet();
+  await harness.settle();
+
+  // 仅读取 qldock_settings_v1，未读取 qldock_items_v1，抽屉为空，host 变为可见
+  assert.deepEqual(harness.storageReads, [['qldock_settings_v1']]);
+  assert.equal(harness.host.style.display, '');
+  assert.equal(harness.host.getAttribute('data-theme'), 'light');
+  assert.equal(harness.handleHit.style.top, '75%');
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.equal(harness.drawer.children.length, 0);
+  assert.equal(harness.drawer.offsetHeightReads, 0);
+  assert.equal(harness.changeListeners.length, 1);
+
+  // 点击展开：立即挂载 panel（仅一次），取消挂载前监听，并等待 onReady 后用渲染高度重算定位
+  harness.drawer.mockOffsetHeight = 460;
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  assert.equal(harness.getMountPanelCalls(), 1);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  // 挂载前 onSettingsChange 已取消，由 mountPanel 的 onChange 接管（总监听器数仍为 1）
+  assert.equal(harness.changeListeners.length, 1);
+  const readsBeforeReady = harness.drawer.offsetHeightReads;
+  assert.ok(readsBeforeReady >= 1);
+
+  await harness.settle();
+  // init() 完成后 onReady() 应再次调用 positionDrawer() 读取渲染后的 offsetHeight
+  assert.ok(harness.drawer.offsetHeightReads > readsBeforeReady);
+  assert.equal(harness.drawer.querySelectorAll('.ql-card').length, 2);
+
+  // 关闭后再次点击展开，不重复调用 mountPanel
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  assert.equal(harness.getMountPanelCalls(), 1);
+});
+
+test('content/dock.js 在 hiddenHosts 域名保持隐藏且永不调用 mountPanel', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'secret.example.com',
+    deferInitialGet: true,
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: ['secret.example.com']
+      }
+    }
+  });
+
+  // 加载前隐藏
+  assert.equal(harness.host.style.display, 'none');
+
+  harness.flushInitialGet();
+  await harness.settle();
+
+  // 加载后依然隐藏，未读 items，未挂载 panel
+  assert.equal(harness.host.style.display, 'none');
+  assert.deepEqual(harness.storageReads, [['qldock_settings_v1']]);
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.equal(harness.drawer.children.length, 0);
+
+  // 即使触发悬停或点击也不挂载
+  harness.handleHit.dispatchEvent({ type: 'mouseenter' });
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle(130);
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+});
+
+test('content/dock.js 抽屉关闭时 window resize 不读取 drawer.offsetHeight 也不改写内联样式', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  assert.equal(harness.drawer.offsetHeightReads, 0);
+  assert.equal(harness.drawer.style.top, '');
+  assert.equal(harness.drawer.style.bottom, '');
+
+  // 关闭状态下连续触发多次 resize
+  harness.sandbox.innerHeight = 600;
+  harness.sandbox.dispatchWindowEvent({ type: 'resize' });
+  harness.sandbox.innerHeight = 900;
+  harness.sandbox.dispatchWindowEvent({ type: 'resize' });
+
+  assert.equal(harness.drawer.offsetHeightReads, 0);
+  assert.equal(harness.drawer.style.top, '');
+  assert.equal(harness.drawer.style.bottom, '');
+
+  // 打开抽屉后再 resize，应当读取 offsetHeight 并更新定位样式
+  harness.drawer.mockOffsetHeight = 360;
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  const readsAfterOpen = harness.drawer.offsetHeightReads;
+  harness.sandbox.innerHeight = 720;
+  harness.sandbox.dispatchWindowEvent({ type: 'resize' });
+  assert.ok(harness.drawer.offsetHeightReads > readsAfterOpen);
+  assert.ok(harness.drawer.style.top.endsWith('px'));
+});
+
+test('content/dock.js 未挂载标签页响应外部 qldock_settings_v1 更新且不读取 qldock_items_v1', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'Steam', url: 'steam://open/main', iconType: 'auto', iconValue: '' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.equal(harness.host.style.display, '');
+
+  // 从外部上下文（如 Popup）更新 settings：切换为左侧、深色、topPercent=24、加入 hiddenHosts
+  await new Promise((resolve) => {
+    harness.mockChrome.storage.local.set(
+      {
+        qldock_settings_v1: {
+          side: 'left',
+          topPercent: 24,
+          hoverOpen: false,
+          theme: 'dark',
+          hiddenHosts: ['example.com']
+        }
+      },
+      resolve
+    );
+  });
+  await harness.settle();
+
+  assert.equal(harness.host.getAttribute('data-theme'), 'dark');
+  assert.equal(harness.wrap.classList.contains('is-left'), true);
+  assert.equal(harness.handleHit.style.top, '24%');
+  assert.equal(harness.host.style.display, 'none');
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.ok(harness.storageReads.every((keys) => !keys.includes('qldock_items_v1')));
+
+  // 再从 hiddenHosts 移除，恢复可见，但 hoverOpen 为 false 时悬停不应挂载
+  await new Promise((resolve) => {
+    harness.mockChrome.storage.local.set(
+      {
+        qldock_settings_v1: {
+          side: 'left',
+          topPercent: 24,
+          hoverOpen: false,
+          theme: 'dark',
+          hiddenHosts: []
+        }
+      },
+      resolve
+    );
+  });
+  await harness.settle();
+
+  assert.equal(harness.host.style.display, '');
+  harness.handleHit.dispatchEvent({ type: 'mouseenter' });
+  await harness.settle(130);
+  assert.equal(harness.getMountPanelCalls(), 0);
+  assert.ok(harness.storageReads.every((keys) => !keys.includes('qldock_items_v1')));
+});
+
+test('content/dock.js 悬停意图在 100ms 延迟期间立即预挂载面板并按时展开', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+  assert.equal(harness.getMountPanelCalls(), 0);
+
+  // 触发 mouseenter：在 100ms 展开定时器到期前应立即触发 mountPanel（加载与悬停延迟重叠）
+  harness.handleHit.dispatchEvent({ type: 'mouseenter' });
+  assert.equal(harness.getMountPanelCalls(), 1);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+
+  await harness.settle(140);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  assert.equal(harness.drawer.querySelectorAll('.ql-card').length, 1);
+  assert.equal(harness.getMountPanelCalls(), 1);
+});
