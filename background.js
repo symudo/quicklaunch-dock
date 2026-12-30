@@ -1,46 +1,10 @@
 'use strict';
 
-const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
-
-const BLOCKED_SCHEMES = new Set([
-  'javascript',
-  'vbscript',
-  'data',
-  'blob',
-  'about',
-  'chrome',
-  'edge',
-  'file',
-  'moz-extension',
-  'chrome-extension'
-]);
-
-function classifyUrl(rawUrl) {
-  if (typeof rawUrl !== 'string') return { valid: false, error: '无效链接' };
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /[\r\n\u0000-\u001f]/.test(trimmed)) {
-    return { valid: false, error: '链接包含非法字符' };
-  }
-  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(trimmed);
-  if (!match || !match[2]) {
-    return { valid: false, error: '链接缺少有效协议头' };
-  }
-  const scheme = match[1].toLowerCase();
-  if (BLOCKED_SCHEMES.has(scheme)) {
-    return { valid: false, error: `不允许打开 ${scheme}: 协议` };
-  }
-  if (scheme === 'http' || scheme === 'https') {
-    try {
-      const parsed = new URL(trimmed);
-      if (!parsed.hostname) {
-        return { valid: false, error: '网页链接缺少域名' };
-      }
-    } catch (_) {
-      return { valid: false, error: '网页链接格式无效' };
-    }
-    return { valid: true, kind: 'web', url: trimmed, scheme };
-  }
-  return { valid: true, kind: 'custom', url: trimmed, scheme };
+if (
+  (!globalThis.QLDock || !globalThis.QLDock.protocol || !globalThis.QLDock.store) &&
+  typeof importScripts === 'function'
+) {
+  importScripts('shared/protocol.js', 'shared/store.js');
 }
 
 function createTab(url, openerTabId) {
@@ -76,8 +40,9 @@ function isSchemeKnown(scheme) {
         resolve(false);
         return;
       }
-      chrome.storage.local.get([STORAGE_KEY_KNOWN_SCHEMES], (res) => {
-        const map = res && res[STORAGE_KEY_KNOWN_SCHEMES];
+      const knownSchemesKey = globalThis.QLDock.store.STORAGE_KEY_KNOWN_SCHEMES;
+      chrome.storage.local.get([knownSchemesKey], (res) => {
+        const map = res && res[knownSchemesKey];
         resolve(Boolean(map && map[scheme]));
       });
     } catch (_) {
@@ -147,9 +112,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  const check = classifyUrl(message.url);
+  const check = globalThis.QLDock.protocol.validateUrl(message.url);
   if (!check.valid) {
-    sendResponse({ ok: false, error: check.error });
+    sendResponse({ ok: false, error: check.reason });
     return false;
   }
 

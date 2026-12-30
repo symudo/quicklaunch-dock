@@ -13,6 +13,8 @@
   ],
   "background": {
     "scripts": [
+      "shared/protocol.js",
+      "shared/store.js",
       "background.js"
     ]
   },

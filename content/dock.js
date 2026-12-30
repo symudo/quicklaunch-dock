@@ -44,7 +44,7 @@
   let hoverOpenEnabled = true;
   let currentTopPercent = 42;
   let isHostHidden = false;
-  let isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  let isFullscreen = Boolean(document.fullscreenElement);
   let openTimer = null;
   let closeTimer = null;
   let isDragging = false;
@@ -207,11 +207,10 @@
   window.addEventListener('blur', finishDrag);
 
   function onFullscreenChange() {
-    isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    isFullscreen = Boolean(document.fullscreenElement);
     updateVisibility();
   }
   document.addEventListener('fullscreenchange', onFullscreenChange);
-  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
   let panelApi = null;
 
@@ -230,7 +229,7 @@
   // 点击网页空白处时若非锁定状态则收起
   document.addEventListener('mousedown', (e) => {
     if (!isOpen || isLocked) return;
-    const path = e.composedPath ? e.composedPath() : [];
+    const path = e.composedPath();
     if (!path.includes(host)) {
       clearTimers();
       setOpen(false);
@@ -261,4 +260,4 @@
 
   updateVisibility();
   (document.documentElement || document.body).appendChild(host);
-})(typeof globalThis !== 'undefined' ? globalThis : window);
+})(globalThis);

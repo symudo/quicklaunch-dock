@@ -118,7 +118,11 @@ test('Manifest 文件结构与所有引用资源完整性校验', () => {
   assert.equal(chromeManifest.background.scripts, undefined);
 
   // Firefox 使用 scripts 与 gecko.id
-  assert.deepEqual(firefoxManifest.background.scripts, ['background.js']);
+  assert.deepEqual(firefoxManifest.background.scripts, [
+    'shared/protocol.js',
+    'shared/store.js',
+    'background.js'
+  ]);
   assert.ok(firefoxManifest.browser_specific_settings?.gecko?.id);
 
   // 校验两个 manifest 引用的所有本地文件存在
@@ -307,15 +311,25 @@ test('store CRUD、排序、设置边界截断、JSON 导出导入与实时同�
 test('background.js 消息路由：网页直开、自定义协议透传 openerTabId/known、自动关闭切回原页与危险协议拦截', async () => {
   const { mockChrome, createdTabs, removedTabs, updatedTabs } = createMockChrome();
   const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
-  vm.runInNewContext(bgCode, {
+  const importedScripts = [];
+  const bgContext = vm.createContext({
     chrome: mockChrome,
     URL,
     URLSearchParams,
     encodeURIComponent,
     Set,
     Promise,
-    Error
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        importedScripts.push(rel);
+        const scriptCode = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+        vm.runInContext(scriptCode, bgContext, { filename: rel });
+      }
+    }
   });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+  assert.deepEqual(importedScripts, ['shared/protocol.js', 'shared/store.js']);
 
   globalThis.chrome = mockChrome;
 
@@ -368,10 +382,44 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   assert.equal(createdTabs.length, 4);
   assert.equal(createdTabs[3].url, 'https://github.com');
 
-  // 3. 恶意协议与不完整网页链接 -> 拦截拒绝
-  await assert.rejects(() => store.openLink({ name: 'XSS', url: 'javascript:alert(1)' }), /不允许/);
-  await assert.rejects(() => store.openLink({ name: 'BadHttp', url: 'http://' }), /格式无效|缺少域名/);
+  // 3. 恶意协议、file:// 与不完整网页链接 -> 拦截拒绝并返回 shared/protocol.js 规范错误信息
+  await assert.rejects(
+    () => store.openLink({ name: 'XSS', url: 'javascript:alert(1)' }),
+    { message: protocol.validateUrl('javascript:alert(1)').reason }
+  );
+  await assert.rejects(
+    () => store.openLink({ name: 'LocalFile', url: 'file:///C:/Windows/notepad.exe' }),
+    { message: protocol.validateUrl('file:///C:/Windows/notepad.exe').reason }
+  );
+  await assert.rejects(
+    () => store.openLink({ name: 'BadHttp', url: 'http://' }),
+    { message: protocol.validateUrl('http://').reason }
+  );
   assert.equal(createdTabs.length, 4);
+
+  // 4. Firefox background.scripts 预加载场景（无 importScripts）也能正常路由与校验
+  const ffEnv = createMockChrome();
+  const ffContext = vm.createContext({
+    chrome: ffEnv.mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  });
+  for (const rel of ['shared/protocol.js', 'shared/store.js', 'background.js']) {
+    const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    vm.runInContext(code, ffContext, { filename: rel });
+  }
+  const ffRejectResp = await new Promise((resolve) => {
+    ffEnv.mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'LocalFile', url: 'file:///etc/hosts' },
+      resolve
+    );
+  });
+  assert.equal(ffRejectResp.ok, false);
+  assert.equal(ffRejectResp.error, protocol.validateUrl('file:///etc/hosts').reason);
 });
 
 test('extract-changelog.mjs：从 CHANGELOG.md 精准提取对应版本更新日志', () => {
@@ -509,6 +557,10 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
 
   // 验证 dist/firefox/manifest.json 确实是 Firefox 版
   const builtFfManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
-  assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
+  assert.deepEqual(builtFfManifest.background.scripts, [
+    'shared/protocol.js',
+    'shared/store.js',
+    'background.js'
+  ]);
   assert.equal(builtFfManifest.background.service_worker, undefined);
 });
