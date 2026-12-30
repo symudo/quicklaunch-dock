@@ -24,16 +24,23 @@
   const wrap = document.createElement('div');
   wrap.className = 'ql-dock-wrap';
 
-  const handleHit = document.createElement('div');
+  const handleHit = document.createElement('button');
+  handleHit.type = 'button';
   handleHit.className = 'ql-handle-hit';
   handleHit.title = 'QuickLaunch Dock（悬停展开，上下拖动可调节位置）';
+  handleHit.setAttribute('aria-label', 'QuickLaunch Dock');
+  handleHit.setAttribute('aria-expanded', 'false');
+  handleHit.setAttribute('aria-controls', 'ql-dock-drawer');
 
-  const handleBar = document.createElement('div');
+  const handleBar = document.createElement('span');
   handleBar.className = 'ql-handle-bar';
+  handleBar.setAttribute('aria-hidden', 'true');
   handleHit.appendChild(handleBar);
 
   const drawer = document.createElement('div');
+  drawer.id = 'ql-dock-drawer';
   drawer.className = 'ql-dock-drawer';
+  drawer.inert = true;
 
   wrap.appendChild(handleHit);
   wrap.appendChild(drawer);
@@ -41,6 +48,7 @@
 
   let isOpen = false;
   let isLocked = false;
+  let isDrawerFocusWithin = false;
   let hoverOpenEnabled = true;
   let currentTopPercent = 42;
   let isSettingsLoaded = false;
@@ -63,10 +71,15 @@
     if (shouldHide) {
       clearTimers();
       isOpen = false;
+      isDrawerFocusWithin = false;
+      drawer.inert = true;
+      handleHit.setAttribute('aria-expanded', 'false');
       wrap.classList.remove('is-open');
       host.style.display = 'none';
     } else {
       host.style.display = '';
+      drawer.inert = !isOpen;
+      handleHit.setAttribute('aria-expanded', String(isOpen));
     }
   }
 
@@ -112,14 +125,41 @@
     positionDrawer();
   }
 
-  function setOpen(nextOpen) {
+  let pendingFocusDrawer = false;
+
+  function setOpen(nextOpen, options) {
+    const openOpts = options || {};
     if (nextOpen && !isHostVisible()) return;
-    isOpen = nextOpen;
+    isOpen = Boolean(nextOpen);
+    drawer.inert = !isOpen;
+    handleHit.setAttribute('aria-expanded', String(isOpen));
     if (isOpen) {
+      pendingFocusDrawer = Boolean(openOpts.focusDrawer);
       ensurePanelMounted();
       positionDrawer();
+    } else {
+      pendingFocusDrawer = false;
+      isDrawerFocusWithin = false;
     }
     wrap.classList.toggle('is-open', isOpen);
+    if (isOpen && openOpts.focusDrawer) {
+      const focusTarget = () => {
+        if (!isOpen) return;
+        if (panelApi && typeof panelApi.focusPrimary === 'function') {
+          panelApi.focusPrimary();
+        } else {
+          const firstFocusable = drawer.querySelector('input, button, [tabindex]:not([tabindex="-1"])');
+          if (firstFocusable) firstFocusable.focus();
+        }
+      };
+      void drawer.offsetWidth;
+      focusTarget();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(focusTarget);
+      }
+    } else if (!isOpen && openOpts.restoreFocus && !isHostHidden && !isFullscreen) {
+      handleHit.focus();
+    }
   }
 
   function scheduleOpen() {
@@ -141,13 +181,13 @@
   }
 
   function scheduleClose() {
-    if (isLocked || isDragging) return;
+    if (isLocked || isDragging || isDrawerFocusWithin) return;
     if (openTimer) {
       clearTimeout(openTimer);
       openTimer = null;
     }
     closeTimer = setTimeout(() => {
-      if (!isLocked && !isDragging) {
+      if (!isLocked && !isDragging && !isDrawerFocusWithin) {
         setOpen(false);
       }
     }, 320);
@@ -174,13 +214,40 @@
     scheduleClose();
   });
 
-  handleHit.addEventListener('click', () => {
+  drawer.addEventListener('focusin', () => {
+    isDrawerFocusWithin = true;
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  });
+
+  drawer.addEventListener('focusout', (e) => {
+    if (!e.relatedTarget || !drawer.contains(e.relatedTarget)) {
+      isDrawerFocusWithin = false;
+    }
+  });
+
+  handleHit.addEventListener('click', (e) => {
     if (didDragMove) {
       didDragMove = false;
       return;
     }
     clearTimers();
-    setOpen(!isOpen);
+    const isKeyboard = e.detail === 0;
+    const nextOpen = !isOpen;
+    setOpen(nextOpen, { focusDrawer: nextOpen && isKeyboard });
+  });
+
+  handleHit.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const delta = e.key === 'ArrowUp' ? -4 : 4;
+      currentTopPercent = Math.max(8, Math.min(88, currentTopPercent + delta));
+      handleHit.style.top = currentTopPercent + '%';
+      positionDrawer();
+      store.saveSettings({ topPercent: currentTopPercent }).catch(() => {});
+    }
   });
 
   // 上下拖拽拉手调节停靠高度
@@ -252,6 +319,10 @@
       onReady() {
         if (isOpen) {
           positionDrawer();
+          if (pendingFocusDrawer && panelApi && typeof panelApi.focusPrimary === 'function') {
+            pendingFocusDrawer = false;
+            panelApi.focusPrimary();
+          }
         }
       },
       onLaunched() {
@@ -269,9 +340,13 @@
       e.stopPropagation();
       return;
     }
-    if (!isLocked) {
+    const canDismiss =
+      panelApi && typeof panelApi.canDismissOnEscape === 'function'
+        ? panelApi.canDismissOnEscape()
+        : !isLocked;
+    if (canDismiss) {
       clearTimers();
-      setOpen(false);
+      setOpen(false, { restoreFocus: true });
     }
   });
 
