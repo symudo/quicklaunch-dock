@@ -883,6 +883,54 @@
       color: var(--ql-text);
     }
 
+    .ql-handoff-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--ql-accent-soft);
+      border: 1px solid var(--ql-accent);
+      font-size: 12px;
+      color: var(--ql-text);
+    }
+
+    .ql-handoff-text {
+      flex: 1;
+      min-width: 0;
+      line-height: 1.4;
+      font-weight: 500;
+    }
+
+    .ql-handoff-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .ql-handoff-dismiss {
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ql-text-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      padding: 0;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .ql-handoff-dismiss:hover {
+      background: var(--ql-surface-hover);
+      color: var(--ql-text);
+    }
+
     .ql-btn-wrap {
       display: flex;
       flex-wrap: wrap;

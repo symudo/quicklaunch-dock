@@ -71,6 +71,7 @@
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
     const currentHostname = typeof opts.currentHostname === 'string' ? opts.currentHostname.trim() : '';
+    const handoffToken = typeof opts.handoffToken === 'string' ? opts.handoffToken.trim() : '';
     const store = global.QLDock.store;
     const protocol = global.QLDock.protocol;
     const regParser = global.QLDock.regParser;
@@ -81,6 +82,8 @@
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
       editingId: null,
+      formDraft: null,
+      pendingHandoffAction: null,
       confirmDelete: false,
       search: '',
       pinned: false,
@@ -98,6 +101,12 @@
     let didPopupAutoFocus = false;
     let draggedItemId = null;
     let fileDragDepth = 0;
+    let handoffRedirectInFlight = false;
+
+    function clearHandoffState() {
+      state.formDraft = null;
+      state.pendingHandoffAction = null;
+    }
 
     const panelClass =
       'ql-panel' + (mode === 'popup' ? ' is-popup' : mode === 'tab' ? ' is-tab' : '');
@@ -226,8 +235,9 @@
       }
     }
 
-    function openRegImporter(fallbackTabView) {
-      triggerFilePicker(regFileInput, fallbackTabView || 'settings');
+    function openRegImporter(fallbackTabView, handoffOptions) {
+      const extra = Object.assign({ pendingAction: 'reg-import' }, handoffOptions || {});
+      triggerFilePicker(regFileInput, fallbackTabView || 'settings', extra);
     }
 
     async function runSafe(fn) {
@@ -238,21 +248,120 @@
       }
     }
 
-    function openInTabForFileAction(targetView) {
-      if (global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL) {
-        const url =
-          global.chrome.runtime.getURL('popup/popup.html') +
-          '?tab=1&view=' +
-          encodeURIComponent(targetView || 'settings');
-        global.chrome.tabs.create({ url, active: true });
+    async function openInTabForFileAction(targetView, handoffOptions) {
+      if (!(global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL)) {
+        return false;
+      }
+      if (handoffRedirectInFlight) {
         return true;
       }
-      return false;
+      handoffRedirectInFlight = true;
+      try {
+        const optsInfo = handoffOptions && typeof handoffOptions === 'object' ? handoffOptions : {};
+        const view = targetView || 'settings';
+        let token = '';
+        if (typeof store.saveHandoff === 'function') {
+          const draft =
+            typeof optsInfo.getFormDraft === 'function'
+              ? optsInfo.getFormDraft()
+              : optsInfo.formDraft || null;
+          const payload = {
+            editingId: draft && typeof draft.editingId === 'string' ? draft.editingId : null,
+            name: draft && typeof draft.name === 'string' ? draft.name : '',
+            url: draft && typeof draft.url === 'string' ? draft.url : '',
+            iconType: draft && draft.iconType ? draft.iconType : 'auto',
+            iconDraft: {
+              emoji:
+                draft && draft.iconDraft && typeof draft.iconDraft.emoji === 'string'
+                  ? draft.iconDraft.emoji
+                  : '',
+              image:
+                draft && draft.iconDraft && typeof draft.iconDraft.image === 'string'
+                  ? draft.iconDraft.image
+                  : ''
+            },
+            targetView: view,
+            pendingAction: optsInfo.pendingAction || null,
+            createdAt: Date.now()
+          };
+          try {
+            token = await store.saveHandoff(payload);
+          } catch (_) {
+            token = '';
+          }
+        }
+        const query = new URLSearchParams({
+          tab: '1',
+          view
+        });
+        if (token) {
+          query.set('handoff', token);
+        }
+        const url = global.chrome.runtime.getURL('popup/popup.html') + '?' + query.toString();
+        global.chrome.tabs.create({ url, active: true });
+        return true;
+      } finally {
+        handoffRedirectInFlight = false;
+      }
     }
 
-    function triggerFilePicker(inputEl, targetView) {
+    function createHandoffBanner(action, onContinue) {
+      const metaMap = {
+        'icon-image': {
+          text: '已保留编辑内容，点击继续选择本地图标',
+          buttonText: '选择图片'
+        },
+        'reg-import': {
+          text: '已在新标签页打开，点击继续选择 .reg 文件',
+          buttonText: '选择 .reg 文件'
+        },
+        'json-import': {
+          text: '已在新标签页打开，点击继续选择 JSON 备份文件',
+          buttonText: '选择 JSON 文件'
+        }
+      };
+      const meta = metaMap[action];
+      if (!meta) return null;
+
+      const banner = el('div', 'ql-handoff-banner');
+      banner.setAttribute('role', 'status');
+      banner.setAttribute('data-role', 'handoff-banner');
+      banner.setAttribute('data-action', action);
+
+      banner.appendChild(el('span', 'ql-handoff-text', meta.text));
+
+      const actions = el('div', 'ql-handoff-actions');
+      const primaryBtn = el('button', 'ql-btn is-sm is-primary', meta.buttonText);
+      primaryBtn.type = 'button';
+      primaryBtn.setAttribute('data-role', 'handoff-continue');
+      primaryBtn.addEventListener('click', () => {
+        state.pendingHandoffAction = null;
+        banner.remove();
+        if (typeof onContinue === 'function') {
+          onContinue();
+        }
+      });
+
+      const dismissBtn = el('button', 'ql-handoff-dismiss', '✕');
+      dismissBtn.type = 'button';
+      dismissBtn.title = '关闭提示';
+      dismissBtn.setAttribute('aria-label', '关闭提示');
+      dismissBtn.setAttribute('data-role', 'handoff-dismiss');
+      dismissBtn.addEventListener('click', () => {
+        state.pendingHandoffAction = null;
+        banner.remove();
+      });
+
+      actions.appendChild(primaryBtn);
+      actions.appendChild(dismissBtn);
+      banner.appendChild(actions);
+      return { banner, primaryBtn };
+    }
+
+    function triggerFilePicker(inputEl, targetView, handoffOptions) {
       if (mode === 'popup') {
-        if (openInTabForFileAction(targetView)) {
+        if (global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL) {
+          openInTabForFileAction(targetView, handoffOptions);
           return;
         }
       }
@@ -399,6 +508,7 @@
         backBtn.addEventListener('click', () => {
           state.view = 'list';
           state.editingId = null;
+          clearHandoffState();
           state.confirmDelete = false;
           state.regDraft = null;
           render();
@@ -448,6 +558,7 @@
         addBtn.addEventListener('click', () => {
           state.view = 'form';
           state.editingId = null;
+          clearHandoffState();
           state.confirmDelete = false;
           render();
         });
@@ -586,6 +697,7 @@
         addBtn.addEventListener('click', () => {
           state.view = 'form';
           state.editingId = null;
+          clearHandoffState();
           render();
         });
         const regBtn = el('button', 'ql-btn', '导入 .reg');
@@ -644,6 +756,7 @@
             e.stopPropagation();
             state.view = 'form';
             state.editingId = item.id;
+            clearHandoffState();
             state.confirmDelete = false;
             render();
           });
@@ -670,6 +783,7 @@
             e.stopPropagation();
             state.view = 'form';
             state.editingId = item.id;
+            clearHandoffState();
             state.confirmDelete = false;
             render();
           });
@@ -685,21 +799,71 @@
       const existing = state.editingId
         ? state.items.find((x) => x.id === state.editingId)
         : null;
+      const restoredDraft = state.formDraft;
+      state.formDraft = null;
 
       let formState = {
-        name: existing ? existing.name : '',
-        url: existing ? existing.url : '',
-        iconType: existing ? existing.iconType : 'auto'
+        name: restoredDraft ? restoredDraft.name : existing ? existing.name : '',
+        url: restoredDraft ? restoredDraft.url : existing ? existing.url : '',
+        iconType: restoredDraft ? restoredDraft.iconType : existing ? existing.iconType : 'auto'
       };
 
       // 按图标类型隔离草稿值，避免切换 Emoji / 图片图标时互相污染
       const iconDraft = {
-        emoji: existing && existing.iconType === 'emoji' ? existing.iconValue : '',
-        image: existing && existing.iconType === 'image' ? existing.iconValue : ''
+        emoji: restoredDraft
+          ? restoredDraft.iconDraft.emoji
+          : existing && existing.iconType === 'emoji'
+          ? existing.iconValue
+          : '',
+        image: restoredDraft
+          ? restoredDraft.iconDraft.image
+          : existing && existing.iconType === 'image'
+          ? existing.iconValue
+          : ''
       };
+
+      function getFormDraft() {
+        return {
+          editingId: state.editingId,
+          name: formState.name,
+          url: formState.url,
+          iconType: formState.iconType,
+          iconDraft: {
+            emoji: iconDraft.emoji,
+            image: iconDraft.image
+          }
+        };
+      }
 
       const body = el('div', 'ql-body');
       const form = el('form', 'ql-form');
+
+      let iconFileInputRef = null;
+      let selectIconTypeRef = null;
+      let handoffPrimaryBtn = null;
+
+      if (state.pendingHandoffAction === 'icon-image' || state.pendingHandoffAction === 'reg-import') {
+        const pendingAction = state.pendingHandoffAction;
+        const bannerObj = createHandoffBanner(pendingAction, () => {
+          if (pendingAction === 'icon-image') {
+            if (formState.iconType !== 'image' && typeof selectIconTypeRef === 'function') {
+              selectIconTypeRef('image');
+            }
+            if (iconFileInputRef) {
+              triggerFilePicker(iconFileInputRef, 'form', {
+                pendingAction: 'icon-image',
+                getFormDraft
+              });
+            }
+          } else if (pendingAction === 'reg-import') {
+            openRegImporter('form', { getFormDraft });
+          }
+        });
+        if (bannerObj) {
+          handoffPrimaryBtn = bannerObj.primaryBtn;
+          form.appendChild(bannerObj.banner);
+        }
+      }
 
       if (!existing) {
         const regBanner = el('div', 'ql-form-banner');
@@ -707,7 +871,7 @@
         const regBtn = el('button', 'ql-btn is-sm', '导入 .reg');
         regBtn.type = 'button';
         regBtn.addEventListener('click', () => {
-          openRegImporter('form');
+          openRegImporter('form', { getFormDraft });
         });
         regBanner.appendChild(regBtn);
         form.appendChild(regBanner);
@@ -788,6 +952,7 @@
 
       function renderIconDetail() {
         iconDetailBox.textContent = '';
+        iconFileInputRef = null;
         if (formState.iconType === 'emoji') {
           const emojiInput = el('input', 'ql-input');
           emojiInput.type = 'text';
@@ -823,6 +988,8 @@
           fileInput.type = 'file';
           fileInput.accept = 'image/*';
           fileInput.className = 'ql-hidden';
+          fileInput.setAttribute('data-role', 'icon-file-input');
+          iconFileInputRef = fileInput;
           fileInput.addEventListener('change', async (e) => {
             state.filePicking = false;
             notifyLock();
@@ -843,7 +1010,10 @@
           uploadBtn.type = 'button';
           uploadBtn.title = mode === 'popup' ? '将在新标签页打开以便选择本地图片' : '选择本地图片并自动压缩';
           uploadBtn.addEventListener('click', () => {
-            triggerFilePicker(fileInput, 'form');
+            triggerFilePicker(fileInput, 'form', {
+              pendingAction: 'icon-image',
+              getFormDraft
+            });
           });
 
           row.appendChild(imgInput);
@@ -853,15 +1023,19 @@
         }
       }
 
+      selectIconTypeRef = (nextKey) => {
+        formState.iconType = nextKey;
+        Array.from(seg.children).forEach((c, idx) => {
+          c.classList.toggle('is-active', types[idx].key === nextKey);
+        });
+        renderIconDetail();
+      };
+
       types.forEach((t) => {
         const btn = el('button', 'ql-seg-btn' + (formState.iconType === t.key ? ' is-active' : ''), t.label);
         btn.type = 'button';
         btn.addEventListener('click', () => {
-          formState.iconType = t.key;
-          Array.from(seg.children).forEach((c, idx) => {
-            c.classList.toggle('is-active', types[idx].key === t.key);
-          });
-          renderIconDetail();
+          selectIconTypeRef(t.key);
         });
         seg.appendChild(btn);
       });
@@ -914,6 +1088,7 @@
             clearStaleSearch();
             state.view = 'list';
             state.editingId = null;
+            clearHandoffState();
             state.confirmDelete = false;
             showToast('已删除');
             render();
@@ -930,6 +1105,7 @@
       cancelBtn.addEventListener('click', () => {
         state.view = 'list';
         state.editingId = null;
+        clearHandoffState();
         state.confirmDelete = false;
         render();
       });
@@ -990,6 +1166,7 @@
           }
           state.view = 'list';
           state.editingId = null;
+          clearHandoffState();
           state.confirmDelete = false;
           render();
         } catch (err) {
@@ -1003,13 +1180,36 @@
       body.appendChild(toastEl);
       renderToastOnly();
 
-      setTimeout(() => nameInput.focus(), 20);
+      setTimeout(() => {
+        if (handoffPrimaryBtn && handoffPrimaryBtn.isConnected) {
+          handoffPrimaryBtn.focus();
+        } else {
+          nameInput.focus();
+        }
+      }, 20);
       return body;
     }
 
     function renderSettingsView() {
       const body = el('div', 'ql-body');
       const wrap = el('div', 'ql-form');
+
+      let settingsImportInputRef = null;
+      let handoffPrimaryBtn = null;
+      if (state.pendingHandoffAction === 'reg-import' || state.pendingHandoffAction === 'json-import') {
+        const pendingAction = state.pendingHandoffAction;
+        const bannerObj = createHandoffBanner(pendingAction, () => {
+          if (pendingAction === 'reg-import') {
+            openRegImporter('settings');
+          } else if (pendingAction === 'json-import' && settingsImportInputRef) {
+            triggerFilePicker(settingsImportInputRef, 'settings', { pendingAction: 'json-import' });
+          }
+        });
+        if (bannerObj) {
+          handoffPrimaryBtn = bannerObj.primaryBtn;
+          wrap.appendChild(bannerObj.banner);
+        }
+      }
 
       function addSegField(labelText, optionsList, currentValue, onSelect, isTwo) {
         const field = el('div', 'ql-field');
@@ -1196,6 +1396,8 @@
       importInput.type = 'file';
       importInput.accept = '.json,application/json';
       importInput.className = 'ql-hidden';
+      importInput.setAttribute('data-role', 'json-file-input');
+      settingsImportInputRef = importInput;
       importInput.addEventListener('change', async (e) => {
         state.filePicking = false;
         notifyLock();
@@ -1223,7 +1425,7 @@
       importBtn.type = 'button';
       importBtn.title = mode === 'popup' ? '将在新标签页打开以便选择备份文件' : '从 JSON 备份文件导入';
       importBtn.addEventListener('click', () => {
-        triggerFilePicker(importInput, 'settings');
+        triggerFilePicker(importInput, 'settings', { pendingAction: 'json-import' });
       });
 
       const sampleBtn = el('button', 'ql-btn is-sm', '添加示例');
@@ -1254,6 +1456,13 @@
       toastEl = el('div', 'ql-toast ql-hidden');
       body.appendChild(toastEl);
       renderToastOnly();
+      if (handoffPrimaryBtn) {
+        setTimeout(() => {
+          if (handoffPrimaryBtn && handoffPrimaryBtn.isConnected) {
+            handoffPrimaryBtn.focus();
+          }
+        }, 20);
+      }
       return body;
     }
 
@@ -1454,6 +1663,7 @@
       if (state.view !== 'list') {
         state.view = 'list';
         state.editingId = null;
+        clearHandoffState();
         state.confirmDelete = false;
         state.regDraft = null;
         render();
@@ -1465,6 +1675,40 @@
         return true;
       }
       return false;
+    }
+
+    function applyHandoff(handoff) {
+      if (!handoff || typeof handoff !== 'object') return;
+      if (handoff.targetView === 'form' || handoff.targetView === 'settings' || handoff.targetView === 'list') {
+        state.view = handoff.targetView;
+      }
+      if (handoff.targetView === 'form') {
+        const itemExists = Boolean(
+          handoff.editingId && state.items.some((x) => x.id === handoff.editingId)
+        );
+        state.editingId = itemExists ? handoff.editingId : null;
+        state.formDraft = {
+          name: typeof handoff.name === 'string' ? handoff.name : '',
+          url: typeof handoff.url === 'string' ? handoff.url : '',
+          iconType:
+            handoff.pendingAction === 'icon-image'
+              ? 'image'
+              : handoff.iconType === 'emoji' || handoff.iconType === 'image'
+              ? handoff.iconType
+              : 'auto',
+          iconDraft: {
+            emoji:
+              handoff.iconDraft && typeof handoff.iconDraft.emoji === 'string'
+                ? handoff.iconDraft.emoji
+                : '',
+            image:
+              handoff.iconDraft && typeof handoff.iconDraft.image === 'string'
+                ? handoff.iconDraft.image
+                : ''
+          }
+        };
+      }
+      state.pendingHandoffAction = handoff.pendingAction || null;
     }
 
     function onPanelKeydown(e) {
@@ -1479,6 +1723,14 @@
         const data = await store.loadAll();
         state.items = data.items;
         state.settings = data.settings;
+        if (handoffToken && typeof store.consumeHandoff === 'function') {
+          try {
+            const handoff = await store.consumeHandoff(handoffToken);
+            if (handoff) {
+              applyHandoff(handoff);
+            }
+          } catch (_) {}
+        }
         notifySettings();
         render();
         if (mode === 'popup' && !didPopupAutoFocus && searchInputRef) {

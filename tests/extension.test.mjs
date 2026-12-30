@@ -14,13 +14,56 @@ const protocol = require(path.join(ROOT, 'shared/protocol.js'));
 const regParser = require(path.join(ROOT, 'shared/reg-parser.js'));
 const store = require(path.join(ROOT, 'shared/store.js'));
 
-function createMockChrome() {
+function createMockChrome(options = {}) {
   const storageData = {};
+  const sessionData = {};
   const changeListeners = [];
   const messageListeners = [];
   const createdTabs = [];
   const removedTabs = [];
   const updatedTabs = [];
+
+  function makeStorageArea(backingStore, areaName) {
+    return {
+      get(keys, cb) {
+        const out = {};
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          if (Object.prototype.hasOwnProperty.call(backingStore, k)) {
+            out[k] = structuredClone(backingStore[k]);
+          }
+        }
+        cb(out);
+      },
+      set(payload, cb) {
+        const changes = {};
+        for (const [k, v] of Object.entries(payload)) {
+          changes[k] = { oldValue: backingStore[k], newValue: structuredClone(v) };
+          backingStore[k] = structuredClone(v);
+        }
+        if (cb) cb();
+        for (const fn of changeListeners) {
+          fn(changes, areaName);
+        }
+      }
+    };
+  }
+
+  const storageObj = {
+    local: makeStorageArea(storageData, 'local'),
+    onChanged: {
+      addListener(fn) {
+        changeListeners.push(fn);
+      },
+      removeListener(fn) {
+        const idx = changeListeners.indexOf(fn);
+        if (idx >= 0) changeListeners.splice(idx, 1);
+      }
+    }
+  };
+  if (options.withSession) {
+    storageObj.session = makeStorageArea(sessionData, 'session');
+  }
 
   const mockChrome = {
     runtime: {
@@ -67,43 +110,10 @@ function createMockChrome() {
         if (cb) cb([{ id: 303, active: true }]);
       }
     },
-    storage: {
-      local: {
-        get(keys, cb) {
-          const out = {};
-          const list = Array.isArray(keys) ? keys : [keys];
-          for (const k of list) {
-            if (Object.prototype.hasOwnProperty.call(storageData, k)) {
-              out[k] = structuredClone(storageData[k]);
-            }
-          }
-          cb(out);
-        },
-        set(payload, cb) {
-          const changes = {};
-          for (const [k, v] of Object.entries(payload)) {
-            changes[k] = { oldValue: storageData[k], newValue: structuredClone(v) };
-            storageData[k] = structuredClone(v);
-          }
-          if (cb) cb();
-          for (const fn of changeListeners) {
-            fn(changes, 'local');
-          }
-        }
-      },
-      onChanged: {
-        addListener(fn) {
-          changeListeners.push(fn);
-        },
-        removeListener(fn) {
-          const idx = changeListeners.indexOf(fn);
-          if (idx >= 0) changeListeners.splice(idx, 1);
-        }
-      }
-    }
+    storage: storageObj
   };
 
-  return { mockChrome, storageData, createdTabs, removedTabs, updatedTabs };
+  return { mockChrome, storageData, sessionData, createdTabs, removedTabs, updatedTabs };
 }
 
 test('Manifest 文件结构与所有引用资源完整性校验', () => {
@@ -511,4 +521,127 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   const builtFfManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
+});
+
+test('store 一次性 handoff：优先使用 storage.session、缺失时回退 storage.local、消费即删、TTL 过期清理且不触发 onChange', async () => {
+  // 1. 优先使用 chrome.storage.session
+  {
+    const { mockChrome, storageData, sessionData } = createMockChrome({ withSession: true });
+    globalThis.chrome = mockChrome;
+
+    let changeCount = 0;
+    const unsub = store.onChange(() => {
+      changeCount += 1;
+    });
+
+    const baseTime = 1_700_000_000_000;
+    const token = await store.saveHandoff(
+      {
+        editingId: 'ql_existing_1',
+        name: 'Obsidian Updated',
+        url: 'obsidian://open?vault=Draft',
+        iconType: 'image',
+        iconDraft: { emoji: '📝', image: 'data:image/png;base64,iVBORw0KGgo=' },
+        targetView: 'form',
+        pendingAction: 'icon-image',
+        createdAt: baseTime
+      },
+      { now: baseTime }
+    );
+
+    assert.ok(token.startsWith('ho_'));
+    assert.ok(sessionData[store.STORAGE_KEY_HANDOFFS][token], '应优先写入 chrome.storage.session');
+    assert.equal(storageData[store.STORAGE_KEY_HANDOFFS], undefined, '存在 session 时不应写入 storage.local');
+    assert.equal(changeCount, 0, '写入 handoff 不应触发 store.onChange');
+
+    const consumed = await store.consumeHandoff(token, { now: baseTime + 1000 });
+    assert.deepEqual(consumed, {
+      editingId: 'ql_existing_1',
+      name: 'Obsidian Updated',
+      url: 'obsidian://open?vault=Draft',
+      iconType: 'image',
+      iconDraft: { emoji: '📝', image: 'data:image/png;base64,iVBORw0KGgo=' },
+      targetView: 'form',
+      pendingAction: 'icon-image',
+      createdAt: baseTime
+    });
+    assert.equal(sessionData[store.STORAGE_KEY_HANDOFFS][token], undefined, '首次读取后应立即删除 handoff');
+    assert.equal(await store.consumeHandoff(token, { now: baseTime + 2000 }), null, '重复读取应返回 null');
+    assert.equal(changeCount, 0, '消费 handoff 不应触发 store.onChange');
+
+    unsub();
+  }
+
+  // 2. chrome.storage.session 不可用时回退 chrome.storage.local，且仍不触发 store.onChange
+  {
+    const { mockChrome, storageData } = createMockChrome({ withSession: false });
+    globalThis.chrome = mockChrome;
+
+    let changeCount = 0;
+    const unsub = store.onChange(() => {
+      changeCount += 1;
+    });
+
+    const baseTime = 1_700_000_000_000;
+    const token = await store.saveHandoff(
+      {
+        editingId: null,
+        name: 'My Tool',
+        url: 'mytool://launch',
+        iconType: 'image',
+        iconDraft: { emoji: '', image: '' },
+        targetView: 'form',
+        pendingAction: 'icon-image',
+        createdAt: baseTime
+      },
+      { now: baseTime }
+    );
+
+    assert.ok(storageData[store.STORAGE_KEY_HANDOFFS][token], '无 session 时应回退写入 chrome.storage.local');
+    assert.equal(changeCount, 0, 'local 回退写入 handoff 也不应触发 store.onChange');
+
+    const consumed = await store.consumeHandoff(token, { now: baseTime + 5000 });
+    assert.equal(consumed.name, 'My Tool');
+    assert.equal(consumed.editingId, null);
+    assert.equal(consumed.pendingAction, 'icon-image');
+    assert.equal(storageData[store.STORAGE_KEY_HANDOFFS][token], undefined);
+    assert.equal(changeCount, 0, 'local 回退消费 handoff 也不应触发 store.onChange');
+
+    unsub();
+  }
+
+  // 3. TTL 过期检测与读写自动清理（prune）
+  {
+    const { mockChrome, sessionData } = createMockChrome({ withSession: true });
+    globalThis.chrome = mockChrome;
+
+    const t0 = 1_700_000_000_000;
+    const expiredToken = await store.saveHandoff(
+      { targetView: 'settings', pendingAction: 'reg-import', createdAt: t0 },
+      { now: t0 }
+    );
+    const freshToken = await store.saveHandoff(
+      { targetView: 'settings', pendingAction: 'json-import', createdAt: t0 + store.HANDOFF_TTL_MS - 10_000 },
+      { now: t0 + store.HANDOFF_TTL_MS - 10_000 }
+    );
+
+    // 超过 TTL 读取过期 token -> 返回 null 且从存储中清理过期项，但保留未过期项
+    const resExpired = await store.consumeHandoff(expiredToken, { now: t0 + store.HANDOFF_TTL_MS + 1 });
+    assert.equal(resExpired, null, '超过 TTL 的 handoff 不应被消费');
+    assert.equal(sessionData[store.STORAGE_KEY_HANDOFFS][expiredToken], undefined, '过期 handoff 应在读取时被清理');
+    assert.ok(sessionData[store.STORAGE_KEY_HANDOFFS][freshToken], '未过期 handoff 应保留');
+
+    // 写入新项时同样清理已过期的旧项
+    const tLate = t0 + store.HANDOFF_TTL_MS * 3;
+    const newestToken = await store.saveHandoff(
+      { targetView: 'form', pendingAction: 'icon-image', name: 'New', createdAt: tLate },
+      { now: tLate }
+    );
+    assert.equal(sessionData[store.STORAGE_KEY_HANDOFFS][freshToken], undefined, '写入时应自动清理过期 handoff');
+    assert.ok(sessionData[store.STORAGE_KEY_HANDOFFS][newestToken]);
+
+    // 空/非法 token 返回 null
+    assert.equal(await store.consumeHandoff(''), null);
+    assert.equal(await store.consumeHandoff(null), null);
+  }
 });

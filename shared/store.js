@@ -4,6 +4,8 @@
   const STORAGE_KEY_ITEMS = 'qldock_items_v1';
   const STORAGE_KEY_SETTINGS = 'qldock_settings_v1';
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
+  const STORAGE_KEY_HANDOFFS = 'qldock_handoffs_v1';
+  const HANDOFF_TTL_MS = 5 * 60 * 1000;
 
   const DEFAULT_SETTINGS = {
     side: 'right',        // 'right' | 'left'
@@ -133,15 +135,15 @@
     return err instanceof Error ? err : new Error(msg || '操作失败');
   }
 
-  function storageGet(keys) {
+  function areaStorageGet(area, keys) {
     return new Promise((resolve, reject) => {
       try {
-        if (!global.chrome || !global.chrome.storage || !global.chrome.storage.local) {
+        if (!area || typeof area.get !== 'function') {
           resolve({});
           return;
         }
-        global.chrome.storage.local.get(keys, (result) => {
-          const err = global.chrome.runtime && global.chrome.runtime.lastError;
+        area.get(keys, (result) => {
+          const err = global.chrome && global.chrome.runtime && global.chrome.runtime.lastError;
           if (err) {
             reject(formatRuntimeError(err));
           } else {
@@ -154,15 +156,15 @@
     });
   }
 
-  function storageSet(payload) {
+  function areaStorageSet(area, payload) {
     return new Promise((resolve, reject) => {
       try {
-        if (!global.chrome || !global.chrome.storage || !global.chrome.storage.local) {
+        if (!area || typeof area.set !== 'function') {
           resolve();
           return;
         }
-        global.chrome.storage.local.set(payload, () => {
-          const err = global.chrome.runtime && global.chrome.runtime.lastError;
+        area.set(payload, () => {
+          const err = global.chrome && global.chrome.runtime && global.chrome.runtime.lastError;
           if (err) {
             reject(formatRuntimeError(err));
           } else {
@@ -172,6 +174,165 @@
       } catch (e) {
         reject(formatRuntimeError(e));
       }
+    });
+  }
+
+  function getLocalStorageArea() {
+    return global.chrome && global.chrome.storage && global.chrome.storage.local
+      ? global.chrome.storage.local
+      : null;
+  }
+
+  function getHandoffStorageArea() {
+    if (
+      global.chrome &&
+      global.chrome.storage &&
+      global.chrome.storage.session &&
+      typeof global.chrome.storage.session.get === 'function' &&
+      typeof global.chrome.storage.session.set === 'function'
+    ) {
+      return global.chrome.storage.session;
+    }
+    return getLocalStorageArea();
+  }
+
+  function storageGet(keys) {
+    return areaStorageGet(getLocalStorageArea(), keys);
+  }
+
+  function storageSet(payload) {
+    return areaStorageSet(getLocalStorageArea(), payload);
+  }
+
+  let handoffQueue = Promise.resolve();
+
+  function enqueueHandoff(task) {
+    const run = handoffQueue.then(task, task);
+    handoffQueue = run.catch(() => {});
+    return run;
+  }
+
+  function createHandoffToken() {
+    if (global.crypto && typeof global.crypto.randomUUID === 'function') {
+      return 'ho_' + global.crypto.randomUUID().replace(/-/g, '');
+    }
+    if (global.crypto && typeof global.crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      global.crypto.getRandomValues(bytes);
+      return (
+        'ho_' +
+        Array.from(bytes)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('')
+      );
+    }
+    return (
+      'ho_' +
+      Date.now().toString(36) +
+      '_' +
+      Math.random().toString(36).slice(2, 10) +
+      Math.random().toString(36).slice(2, 10)
+    );
+  }
+
+  function normalizeHandoffPayload(raw, now) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const rawIconDraft = src.iconDraft && typeof src.iconDraft === 'object' ? src.iconDraft : {};
+    const createdAtNum = Number(src.createdAt);
+    const createdAt = Number.isFinite(createdAtNum) ? createdAtNum : now;
+    const iconType =
+      src.iconType === 'emoji' || src.iconType === 'image' ? src.iconType : 'auto';
+    const targetView =
+      src.targetView === 'form' || src.targetView === 'settings' || src.targetView === 'list'
+        ? src.targetView
+        : 'settings';
+    const pendingAction =
+      src.pendingAction === 'icon-image' ||
+      src.pendingAction === 'reg-import' ||
+      src.pendingAction === 'json-import'
+        ? src.pendingAction
+        : null;
+
+    return {
+      editingId: typeof src.editingId === 'string' && src.editingId.trim() ? src.editingId.trim() : null,
+      name: typeof src.name === 'string' ? src.name : '',
+      url: typeof src.url === 'string' ? src.url : '',
+      iconType,
+      iconDraft: {
+        emoji: typeof rawIconDraft.emoji === 'string' ? rawIconDraft.emoji : '',
+        image: typeof rawIconDraft.image === 'string' ? rawIconDraft.image : ''
+      },
+      targetView,
+      pendingAction,
+      createdAt
+    };
+  }
+
+  function pruneExpiredHandoffs(rawMap, now, ttlMs) {
+    const activeMap = {};
+    let pruned = false;
+    if (!rawMap || typeof rawMap !== 'object') {
+      return { activeMap, pruned: false };
+    }
+    for (const [token, entry] of Object.entries(rawMap)) {
+      if (
+        !entry ||
+        typeof entry !== 'object' ||
+        !Number.isFinite(Number(entry.createdAt)) ||
+        now - Number(entry.createdAt) >= ttlMs
+      ) {
+        pruned = true;
+        continue;
+      }
+      activeMap[token] = entry;
+    }
+    return { activeMap, pruned };
+  }
+
+  function saveHandoff(payload, options) {
+    return enqueueHandoff(async () => {
+      const opts = options && typeof options === 'object' ? options : {};
+      const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+      const ttlMs =
+        Number.isFinite(Number(opts.ttlMs)) && Number(opts.ttlMs) > 0
+          ? Number(opts.ttlMs)
+          : HANDOFF_TTL_MS;
+      const area = getHandoffStorageArea();
+      const data = await areaStorageGet(area, [STORAGE_KEY_HANDOFFS]);
+      const { activeMap } = pruneExpiredHandoffs(data[STORAGE_KEY_HANDOFFS], now, ttlMs);
+      const token = createHandoffToken();
+      activeMap[token] = normalizeHandoffPayload(payload, now);
+      await areaStorageSet(area, { [STORAGE_KEY_HANDOFFS]: activeMap });
+      return token;
+    });
+  }
+
+  function consumeHandoff(token, options) {
+    return enqueueHandoff(async () => {
+      if (typeof token !== 'string' || !token.trim()) {
+        return null;
+      }
+      const cleanToken = token.trim();
+      const opts = options && typeof options === 'object' ? options : {};
+      const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+      const ttlMs =
+        Number.isFinite(Number(opts.ttlMs)) && Number(opts.ttlMs) > 0
+          ? Number(opts.ttlMs)
+          : HANDOFF_TTL_MS;
+      const area = getHandoffStorageArea();
+      const data = await areaStorageGet(area, [STORAGE_KEY_HANDOFFS]);
+      const { activeMap, pruned } = pruneExpiredHandoffs(data[STORAGE_KEY_HANDOFFS], now, ttlMs);
+
+      let found = null;
+      if (Object.prototype.hasOwnProperty.call(activeMap, cleanToken)) {
+        found = normalizeHandoffPayload(activeMap[cleanToken], now);
+        delete activeMap[cleanToken];
+      }
+
+      if (found || pruned) {
+        await areaStorageSet(area, { [STORAGE_KEY_HANDOFFS]: activeMap });
+      }
+      return found;
     });
   }
 
@@ -448,6 +609,8 @@
     STORAGE_KEY_ITEMS,
     STORAGE_KEY_SETTINGS,
     STORAGE_KEY_KNOWN_SCHEMES,
+    STORAGE_KEY_HANDOFFS,
+    HANDOFF_TTL_MS,
     DEFAULT_SETTINGS,
     SAMPLE_ITEMS,
     normalizeItem,
@@ -460,6 +623,8 @@
     getKnownSchemes,
     markSchemeKnown,
     clearKnownSchemes,
+    saveHandoff,
+    consumeHandoff,
     addItem,
     addItemsBatch,
     updateItem,

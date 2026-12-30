@@ -9,7 +9,10 @@ const ROOT = path.resolve(process.cwd());
 const EXT_DIR = path.join(ROOT, 'dist', 'chrome-edge');
 
 const BROWSERS = [
-  { name: 'Edge', exe: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' }
+  ...(process.env.E2E_BROWSER_EXE ? [{ name: 'Custom', exe: process.env.E2E_BROWSER_EXE }] : []),
+  { name: 'Edge', exe: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' },
+  { name: 'Chrome', exe: '/usr/bin/google-chrome' },
+  { name: 'Chromium', exe: '/usr/bin/chromium' }
 ];
 
 function sleep(ms) {
@@ -102,21 +105,23 @@ class CDPClient {
 
 async function runBrowserE2E(browser, testPageUrl, debugPort) {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `qldock-${browser.name.toLowerCase()}-`));
-  const proc = spawn(
-    browser.exe,
-    [
-      `--remote-debugging-port=${debugPort}`,
-      `--user-data-dir=${userDataDir}`,
-      `--disable-extensions-except=${EXT_DIR}`,
-      `--load-extension=${EXT_DIR}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--window-size=1280,820',
-      '--headless=new',
-      testPageUrl
-    ],
-    { stdio: 'ignore' }
-  );
+  const launchArgs = [
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${userDataDir}`,
+    '--enable-unsafe-extension-debugging',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--window-size=1280,820',
+    '--headless=new'
+  ];
+  if (process.platform === 'linux') {
+    launchArgs.push('--no-sandbox', '--disable-dev-shm-usage');
+  } else {
+    launchArgs.push(`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`);
+  }
+  launchArgs.push(testPageUrl);
+
+  const proc = spawn(browser.exe, launchArgs, { stdio: 'ignore' });
 
   let pageCdp = null;
   let popupCdp = null;
@@ -124,13 +129,36 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
   try {
     await waitForDebugger(debugPort);
 
+    // Chrome 137+ 禁用 --load-extension，兼容通过浏览器级 CDP Extensions.loadUnpacked 加载未打包扩展
+    let loadedExtId = null;
+    try {
+      const versionInfo = await fetchJson(`http://127.0.0.1:${debugPort}/json/version`);
+      if (versionInfo && versionInfo.webSocketDebuggerUrl) {
+        const browserCdp = new CDPClient(versionInfo.webSocketDebuggerUrl);
+        await browserCdp.connect();
+        try {
+          const loadRes = await browserCdp.send('Extensions.loadUnpacked', { path: EXT_DIR });
+          if (loadRes && loadRes.id) {
+            loadedExtId = loadRes.id;
+          }
+        } catch (_) {
+          // 旧版浏览器已通过 --load-extension 加载或不支持该 CDP 命令，继续走后续探测
+        } finally {
+          browserCdp.close();
+        }
+      }
+    } catch (_) {}
+
     // 等待我们的扩展 Service Worker 与测试页就绪（排除 Chromium 内置组件扩展）
     let targets = [];
     let pageTarget = null;
-    let extId = null;
+    let extId = loadedExtId;
     for (let i = 0; i < 40; i++) {
       targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
       pageTarget = targets.find((t) => t.type === 'page' && t.url.startsWith(testPageUrl));
+      if (pageTarget && extId) {
+        break;
+      }
       const swList = targets.filter((t) => t.type === 'service_worker' && t.url.endsWith('/background.js'));
       if (pageTarget && swList.length > 0) {
         // 优先匹配非内置扩展，待会儿通过打开 popup/popup.html 验证身份
@@ -163,6 +191,11 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
     pageCdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
     await pageCdp.connect();
     await pageCdp.send('Runtime.enable');
+    if (loadedExtId) {
+      await pageCdp.send('Page.enable');
+      await pageCdp.send('Page.reload', {});
+      await sleep(400);
+    }
 
     // 1. 验证 Content Script Shadow DOM 成功挂载
     let mounted = false;
@@ -485,6 +518,358 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
     const stillExists = targets.some((t) => t.id === knownLauncher.id);
     assert.equal(stillExists, false, `[${browser.name}] 已授权中转页超过 1.3s 仍未自动关闭`);
     console.log(`[E2E:${browser.name}] ✓ 已授权同源中转页自动秒关并切回原页生效（无残留标签）`);
+
+    // 6. 验证 Popup -> Tab 一次性 handoff 全流程
+    const openHandoffTabCdp = async (predicate, label) => {
+      let target = null;
+      for (let i = 0; i < 25; i++) {
+        const list = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
+        target = list.find((t) => t.type === 'page' && predicate(t));
+        if (target) break;
+        await sleep(150);
+      }
+      assert.ok(target, `[${browser.name}] 未打开预期的 handoff 标签页: ${label}`);
+      const cdp = new CDPClient(target.webSocketDebuggerUrl);
+      await cdp.connect();
+      await cdp.send('Runtime.enable');
+      await cdp.send('Page.enable');
+      // 等待面板挂载完成
+      for (let i = 0; i < 25; i++) {
+        const ready = await cdp.eval(`Boolean(document.querySelector('.ql-panel .ql-header'))`);
+        if (ready) break;
+        await sleep(100);
+      }
+      await sleep(80);
+      return { target, cdp };
+    };
+
+    // 先清空 popup 搜索框回到完整列表
+    await popupCdp.eval(`
+      (() => {
+        const search = document.querySelector('.ql-search-bar input');
+        if (search) {
+          search.value = '';
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      })()
+    `);
+    await sleep(120);
+
+    // 6.1 编辑态上传图标：保留 editingId、未保存名称/URL 与图片图标 Tab，URL 中不含敏感/表单载荷
+    const itemsBeforeEdit = await popupCdp.eval(`window.QLDock.store.loadAll().then((d) => d.items.length)`);
+    await popupCdp.eval(`
+      (() => {
+        document.querySelector('.ql-card-edit').click();
+      })()
+    `);
+    await sleep(100);
+    await popupCdp.eval(`
+      (() => {
+        const inputs = document.querySelectorAll('form.ql-form input.ql-input');
+        inputs[0].value = 'Obsidian Edited Draft';
+        inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
+        inputs[1].value = 'obsidian://open?vault=EditedDraft';
+        inputs[1].dispatchEvent(new Event('input', { bubbles: true }));
+        const segBtns = Array.from(document.querySelectorAll('.ql-seg-btn'));
+        segBtns.find((b) => b.textContent === '图片图标').click();
+      })()
+    `);
+    await sleep(80);
+    await popupCdp.eval(`
+      (() => {
+        const uploadBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '上传图');
+        uploadBtn.click();
+      })()
+    `);
+
+    const editHandoff = await openHandoffTabCdp(
+      (t) => t.url.startsWith(`chrome-extension://${extId}/popup/popup.html?`) && t.url.includes('view=form') && t.url.includes('handoff='),
+      'edit icon-image'
+    );
+    try {
+      // 验证 URL 仅含 tab/view/handoff，不泄露表单内容
+      assert.equal(editHandoff.target.url.includes('Obsidian'), false, 'Tab URL 不应包含表单名称');
+      assert.equal(editHandoff.target.url.includes('EditedDraft'), false, 'Tab URL 不应包含表单 URL');
+
+      const restoredEdit = await editHandoff.cdp.eval(`
+        (() => {
+          const title = document.querySelector('.ql-brand span:last-child')?.textContent || '';
+          const inputs = document.querySelectorAll('form.ql-form input.ql-input');
+          const activeSeg = document.querySelector('.ql-seg-btn.is-active')?.textContent || '';
+          const banner = document.querySelector('[data-role="handoff-banner"]');
+          const continueBtn = document.querySelector('[data-role="handoff-continue"]');
+          return {
+            title,
+            name: inputs[0]?.value || '',
+            url: inputs[1]?.value || '',
+            activeSeg,
+            bannerAction: banner?.getAttribute('data-action') || '',
+            continueFocused: document.activeElement === continueBtn
+          };
+        })()
+      `);
+      assert.equal(restoredEdit.title, '编辑快捷方式', `[${browser.name}] 未恢复为编辑态`);
+      assert.equal(restoredEdit.name, 'Obsidian Edited Draft');
+      assert.equal(restoredEdit.url, 'obsidian://open?vault=EditedDraft');
+      assert.equal(restoredEdit.activeSeg, '图片图标');
+      assert.equal(restoredEdit.bannerAction, 'icon-image');
+      assert.equal(restoredEdit.continueFocused, true, `[${browser.name}] 续接提示主按钮未自动聚焦`);
+
+      // 点击续接主按钮：首击即触发 image/* 文件输入并清除提示条
+      const iconClickResult = await editHandoff.cdp.eval(`
+        (() => {
+          const fileInput = document.querySelector('input[data-role="icon-file-input"]');
+          let clickedAccept = '';
+          fileInput.click = () => { clickedAccept = fileInput.accept; };
+          document.querySelector('[data-role="handoff-continue"]').click();
+          return {
+            clickedAccept,
+            bannerRemaining: Boolean(document.querySelector('[data-role="handoff-banner"]'))
+          };
+        })()
+      `);
+      assert.equal(iconClickResult.clickedAccept, 'image/*');
+      assert.equal(iconClickResult.bannerRemaining, false, `[${browser.name}] 点击续接按钮后未清除提示条`);
+
+      // 点击保存：应原地更新已有条目而不新增重复项
+      await editHandoff.cdp.eval(`document.querySelector('form.ql-form button[type="submit"]').click()`);
+      await sleep(250);
+      const afterEditSave = await editHandoff.cdp.eval(`
+        window.QLDock.store.loadAll().then((d) => ({
+          count: d.items.length,
+          hasUpdated: d.items.some((x) => x.name === 'Obsidian Edited Draft' && x.url === 'obsidian://open?vault=EditedDraft')
+        }))
+      `);
+      assert.equal(afterEditSave.count, itemsBeforeEdit, `[${browser.name}] 编辑态保存后条目数不应增加`);
+      assert.equal(afterEditSave.hasUpdated, true, `[${browser.name}] 编辑态保存未更新原条目`);
+
+      // 刷新同一 handoff 标签页：记录已消费删除，不再回填过期草稿或重现提示条
+      await editHandoff.cdp.send('Page.reload', {});
+      await sleep(350);
+      const afterReload = await editHandoff.cdp.eval(`
+        (() => {
+          const title = document.querySelector('.ql-brand span:last-child')?.textContent || '';
+          const inputs = document.querySelectorAll('form.ql-form input.ql-input');
+          return {
+            title,
+            name: inputs[0]?.value || '',
+            url: inputs[1]?.value || '',
+            hasBanner: Boolean(document.querySelector('[data-role="handoff-banner"]'))
+          };
+        })()
+      `);
+      assert.equal(afterReload.title, '新增快捷方式', `[${browser.name}] 刷新后不应重复进入已消费的编辑态`);
+      assert.equal(afterReload.name, '', `[${browser.name}] 刷新后不应重新回填已消费的草稿`);
+      assert.equal(afterReload.hasBanner, false, `[${browser.name}] 刷新后不应重现提示条`);
+
+      const editTabErrors = editHandoff.cdp.events.filter((e) => e.method === 'Runtime.exceptionThrown');
+      assert.equal(editTabErrors.length, 0, `[${browser.name}] 编辑态 handoff 页存在 JS 异常: ${JSON.stringify(editTabErrors)}`);
+      console.log(`[E2E:${browser.name}] ✓ 编辑态图片上传 handoff、续接按钮、原地保存与刷新防重放通过`);
+    } finally {
+      editHandoff.cdp.close();
+      await fetch(`http://127.0.0.1:${debugPort}/json/close/${editHandoff.target.id}`, { method: 'PUT' }).catch(() => {});
+    }
+
+    // 6.2 新增态上传图标：保留已输入名称/URL 并选中图片图标 Tab
+    await popupCdp.eval(`
+      (() => {
+        document.querySelector('.ql-icon-btn[title="返回"]')?.click();
+      })()
+    `);
+    await sleep(100);
+    await popupCdp.eval(`
+      (() => {
+        document.querySelector('.ql-icon-btn.is-primary').click();
+      })()
+    `);
+    await sleep(100);
+    await popupCdp.eval(`
+      (() => {
+        const inputs = document.querySelectorAll('form.ql-form input.ql-input');
+        inputs[0].value = 'Draft New App';
+        inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
+        inputs[1].value = 'myapp://launch';
+        inputs[1].dispatchEvent(new Event('input', { bubbles: true }));
+        const segBtns = Array.from(document.querySelectorAll('.ql-seg-btn'));
+        segBtns.find((b) => b.textContent === '图片图标').click();
+      })()
+    `);
+    await sleep(80);
+    await popupCdp.eval(`
+      (() => {
+        const uploadBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '上传图');
+        uploadBtn.click();
+      })()
+    `);
+
+    const addHandoff = await openHandoffTabCdp(
+      (t) => t.url.startsWith(`chrome-extension://${extId}/popup/popup.html?`) && t.url.includes('view=form') && t.url.includes('handoff='),
+      'add icon-image'
+    );
+    try {
+      const restoredAdd = await addHandoff.cdp.eval(`
+        (() => {
+          const title = document.querySelector('.ql-brand span:last-child')?.textContent || '';
+          const inputs = document.querySelectorAll('form.ql-form input.ql-input');
+          const activeSeg = document.querySelector('.ql-seg-btn.is-active')?.textContent || '';
+          return {
+            title,
+            name: inputs[0]?.value || '',
+            url: inputs[1]?.value || '',
+            activeSeg,
+            bannerAction: document.querySelector('[data-role="handoff-banner"]')?.getAttribute('data-action') || ''
+          };
+        })()
+      `);
+      assert.deepEqual(restoredAdd, {
+        title: '新增快捷方式',
+        name: 'Draft New App',
+        url: 'myapp://launch',
+        activeSeg: '图片图标',
+        bannerAction: 'icon-image'
+      });
+      console.log(`[E2E:${browser.name}] ✓ 新增态图片上传 handoff 保留草稿与图片 Tab 通过`);
+    } finally {
+      addHandoff.cdp.close();
+      await fetch(`http://127.0.0.1:${debugPort}/json/close/${addHandoff.target.id}`, { method: 'PUT' }).catch(() => {});
+    }
+
+    // 6.3 已删除条目的编辑态 handoff 安全回退到新增态，草稿完整且零异常
+    const missingToken = await popupCdp.eval(`
+      window.QLDock.store.saveHandoff({
+        editingId: 'ql_deleted_item_999',
+        name: 'Deleted Draft',
+        url: 'deletedapp://open',
+        iconType: 'image',
+        iconDraft: { emoji: '', image: 'https://example.com/icon.png' },
+        targetView: 'form',
+        pendingAction: 'icon-image',
+        createdAt: Date.now()
+      })
+    `);
+    const missingUrl = `chrome-extension://${extId}/popup/popup.html?tab=1&view=form&handoff=${encodeURIComponent(missingToken)}`;
+    await fetchJson(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(missingUrl)}`, { method: 'PUT' });
+    const missingHandoff = await openHandoffTabCdp((t) => t.url === missingUrl, 'missing item fallback');
+    try {
+      const fallbackCheck = await missingHandoff.cdp.eval(`
+        (() => {
+          const title = document.querySelector('.ql-brand span:last-child')?.textContent || '';
+          const inputs = document.querySelectorAll('form.ql-form input.ql-input');
+          const imgInput = document.querySelector('.ql-upload-row input.ql-input');
+          return {
+            title,
+            name: inputs[0]?.value || '',
+            url: inputs[1]?.value || '',
+            imgVal: imgInput?.value || ''
+          };
+        })()
+      `);
+      assert.deepEqual(fallbackCheck, {
+        title: '新增快捷方式',
+        name: 'Deleted Draft',
+        url: 'deletedapp://open',
+        imgVal: 'https://example.com/icon.png'
+      });
+      const missingErrors = missingHandoff.cdp.events.filter((e) => e.method === 'Runtime.exceptionThrown');
+      assert.equal(missingErrors.length, 0);
+      console.log(`[E2E:${browser.name}] ✓ 已删除条目 handoff 安全回退新增态且保留草稿通过`);
+    } finally {
+      missingHandoff.cdp.close();
+      await fetch(`http://127.0.0.1:${debugPort}/json/close/${missingHandoff.target.id}`, { method: 'PUT' }).catch(() => {});
+    }
+
+    // 6.4 跨视图 handoff：设置页 .reg 导入与 JSON 导入
+    await popupCdp.eval(`
+      (() => {
+        document.querySelector('.ql-icon-btn[title="返回"]')?.click();
+      })()
+    `);
+    await sleep(80);
+    await popupCdp.eval(`
+      (() => {
+        Array.from(document.querySelectorAll('.ql-icon-btn')).find((b) => b.title.includes('设置')).click();
+      })()
+    `);
+    await sleep(100);
+
+    // 触发设置页 .reg 导入
+    await popupCdp.eval(`
+      (() => {
+        Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '导入 .reg').click();
+      })()
+    `);
+    const regHandoff = await openHandoffTabCdp(
+      (t) => t.url.startsWith(`chrome-extension://${extId}/popup/popup.html?`) && t.url.includes('view=settings') && t.url.includes('handoff='),
+      'settings reg-import'
+    );
+    try {
+      const regRes = await regHandoff.cdp.eval(`
+        (() => {
+          const banner = document.querySelector('[data-role="handoff-banner"]');
+          const btn = document.querySelector('[data-role="handoff-continue"]');
+          const focused = document.activeElement === btn;
+          const regInput = document.querySelector('input[data-role="reg-file-input"]');
+          let clickedAccept = '';
+          regInput.click = () => { clickedAccept = regInput.accept; };
+          btn.click();
+          return {
+            action: banner?.getAttribute('data-action') || '',
+            focused,
+            clickedAccept,
+            bannerRemaining: Boolean(document.querySelector('[data-role="handoff-banner"]'))
+          };
+        })()
+      `);
+      assert.deepEqual(regRes, {
+        action: 'reg-import',
+        focused: true,
+        clickedAccept: '.reg',
+        bannerRemaining: false
+      });
+    } finally {
+      regHandoff.cdp.close();
+      await fetch(`http://127.0.0.1:${debugPort}/json/close/${regHandoff.target.id}`, { method: 'PUT' }).catch(() => {});
+    }
+
+    // 触发设置页 JSON 导入
+    await popupCdp.eval(`
+      (() => {
+        Array.from(document.querySelectorAll('button')).find((b) => b.textContent === '导入 JSON').click();
+      })()
+    `);
+    const jsonHandoff = await openHandoffTabCdp(
+      (t) => t.url.startsWith(`chrome-extension://${extId}/popup/popup.html?`) && t.url.includes('view=settings') && t.url.includes('handoff='),
+      'settings json-import'
+    );
+    try {
+      const jsonRes = await jsonHandoff.cdp.eval(`
+        (() => {
+          const banner = document.querySelector('[data-role="handoff-banner"]');
+          const btn = document.querySelector('[data-role="handoff-continue"]');
+          const focused = document.activeElement === btn;
+          const jsonInput = document.querySelector('input[data-role="json-file-input"]');
+          let clickedAccept = '';
+          jsonInput.click = () => { clickedAccept = jsonInput.accept; };
+          btn.click();
+          return {
+            action: banner?.getAttribute('data-action') || '',
+            focused,
+            clickedAccept,
+            bannerRemaining: Boolean(document.querySelector('[data-role="handoff-banner"]'))
+          };
+        })()
+      `);
+      assert.deepEqual(jsonRes, {
+        action: 'json-import',
+        focused: true,
+        clickedAccept: '.json,application/json',
+        bannerRemaining: false
+      });
+      console.log(`[E2E:${browser.name}] ✓ 设置页 .reg 与 JSON 导入 handoff 续接流程通过`);
+    } finally {
+      jsonHandoff.cdp.close();
+      await fetch(`http://127.0.0.1:${debugPort}/json/close/${jsonHandoff.target.id}`, { method: 'PUT' }).catch(() => {});
+    }
 
     // 检查页面与 Popup 无未捕获 JS 异常
     const pageErrors = pageCdp.events.filter((e) => e.method === 'Runtime.exceptionThrown');

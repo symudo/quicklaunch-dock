@@ -7,6 +7,7 @@
   const params = new URLSearchParams(window.location.search);
   const isTabMode = params.get('tab') === '1';
   const initialView = params.get('view') || 'list';
+  const handoffToken = params.get('handoff') || '';
 
   if (isTabMode) {
     document.body.classList.add('is-tab-page');
@@ -20,6 +21,7 @@
   const panelApi = window.QLDock.mountPanel(app, {
     mode: isTabMode ? 'tab' : 'popup',
     initialView,
+    handoffToken,
     onSettingsChange(settings) {
       const theme = (settings && settings.theme) || 'auto';
       app.setAttribute('data-theme', theme);
