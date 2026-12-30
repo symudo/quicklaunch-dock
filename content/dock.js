@@ -15,7 +15,7 @@
   host.setAttribute('data-theme', 'auto');
   host.style.cssText = 'all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; z-index: 2147483647; pointer-events: none;';
 
-  const shadow = host.attachShadow({ mode: 'open' });
+  const shadow = host.attachShadow({ mode: 'closed' });
 
   const styleEl = document.createElement('style');
   styleEl.textContent = PANEL_CSS;
@@ -138,28 +138,37 @@
     }, 320);
   }
 
-  handleHit.addEventListener('mouseenter', () => {
+  function isUntrustedEvent(e) {
+    return Boolean(e && e.isTrusted === false);
+  }
+
+  handleHit.addEventListener('mouseenter', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (hoverOpenEnabled) {
       scheduleOpen();
     }
   });
 
-  handleHit.addEventListener('mouseleave', () => {
+  handleHit.addEventListener('mouseleave', (e) => {
+    if (isUntrustedEvent(e)) return;
     scheduleClose();
   });
 
-  drawer.addEventListener('mouseenter', () => {
+  drawer.addEventListener('mouseenter', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (closeTimer) {
       clearTimeout(closeTimer);
       closeTimer = null;
     }
   });
 
-  drawer.addEventListener('mouseleave', () => {
+  drawer.addEventListener('mouseleave', (e) => {
+    if (isUntrustedEvent(e)) return;
     scheduleClose();
   });
 
-  handleHit.addEventListener('click', () => {
+  handleHit.addEventListener('click', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (didDragMove) {
       didDragMove = false;
       return;
@@ -170,6 +179,7 @@
 
   // 上下拖拽拉手调节停靠高度
   handleHit.addEventListener('mousedown', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (e.button !== 0) return;
     isDragging = true;
     didDragMove = false;
@@ -179,6 +189,7 @@
   });
 
   window.addEventListener('mousemove', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (!isDragging) return;
     const dy = e.clientY - dragStartY;
     if (Math.abs(dy) > 4) {
@@ -192,7 +203,8 @@
     positionDrawer();
   });
 
-  function finishDrag() {
+  function finishDrag(e) {
+    if (isUntrustedEvent(e)) return;
     if (!isDragging) return;
     isDragging = false;
     if (didDragMove) {
@@ -216,6 +228,7 @@
   let panelApi = null;
 
   document.addEventListener('keydown', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (e.key !== 'Escape' || !isOpen) return;
     if (panelApi && typeof panelApi.handleEscape === 'function' && panelApi.handleEscape()) {
       e.stopPropagation();
@@ -229,6 +242,7 @@
 
   // 点击网页空白处时若非锁定状态则收起
   document.addEventListener('mousedown', (e) => {
+    if (isUntrustedEvent(e)) return;
     if (!isOpen || isLocked) return;
     const path = e.composedPath ? e.composedPath() : [];
     if (!path.includes(host)) {

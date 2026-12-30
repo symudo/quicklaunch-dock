@@ -341,7 +341,10 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
       resolve,
-      { tab: { id: 202 } }
+      {
+        tab: { id: 202 },
+        url: 'chrome-extension://mock-ext-id/launcher/launch.html?url=obsidian%3A%2F%2Fopen%3Fvault%3DWork'
+      }
     );
   });
   assert.equal(updatedTabs.length, 1);
@@ -372,6 +375,522 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   await assert.rejects(() => store.openLink({ name: 'XSS', url: 'javascript:alert(1)' }), /不允许/);
   await assert.rejects(() => store.openLink({ name: 'BadHttp', url: 'http://' }), /格式无效|缺少域名/);
   assert.equal(createdTabs.length, 4);
+});
+
+test('background.js 安全隔离：拦截未保存快捷方式的内容脚本请求与非中转页关闭请求', async () => {
+  const { mockChrome, createdTabs, removedTabs, updatedTabs } = createMockChrome();
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  vm.runInNewContext(bgCode, {
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  });
+
+  globalThis.chrome = mockChrome;
+
+  // 保存两个合法快捷方式到 qldock_items_v1
+  await store.addItem({ name: 'Obsidian', url: 'obsidian://open?vault=Work', iconType: 'auto' });
+  await store.addItem({ name: 'GitHub', url: 'https://github.com', iconType: 'auto' });
+
+  const contentScriptSender = {
+    tab: { id: 101, url: 'https://untrusted.example/page' },
+    url: 'https://untrusted.example/page'
+  };
+
+  // 1. 内容脚本请求未保存的自定义协议 -> 必须拒绝且不打开任何标签页
+  const blockedCustom = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'Canary', url: 'canaryproto://ping' },
+      resolve,
+      contentScriptSender
+    );
+  });
+  assert.equal(blockedCustom.ok, false);
+  assert.equal(createdTabs.length, 0);
+
+  // 2. 内容脚本请求未保存的网页链接 -> 必须拒绝
+  const blockedWeb = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'Evil', url: 'https://evil.example/' },
+      resolve,
+      contentScriptSender
+    );
+  });
+  assert.equal(blockedWeb.ok, false);
+  assert.equal(createdTabs.length, 0);
+
+  // 3. 内容脚本请求已保存的自定义协议与网页链接 -> 允许打开
+  const allowedCustom = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'Obsidian', url: 'obsidian://open?vault=Work' },
+      resolve,
+      contentScriptSender
+    );
+  });
+  assert.equal(allowedCustom.ok, true);
+  assert.equal(allowedCustom.kind, 'custom');
+  assert.equal(createdTabs.length, 1);
+
+  const allowedWeb = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'GitHub', url: 'https://github.com' },
+      resolve,
+      contentScriptSender
+    );
+  });
+  assert.equal(allowedWeb.ok, true);
+  assert.equal(allowedWeb.kind, 'web');
+  assert.equal(createdTabs.length, 2);
+
+  // 4. Popup（无 sender.tab）请求仍正常工作
+  const popupAllowed = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'PopupLink', url: 'vscode://' },
+      resolve,
+      { url: 'chrome-extension://mock-ext-id/popup/popup.html' }
+    );
+  });
+  assert.equal(popupAllowed.ok, true);
+  assert.equal(createdTabs.length, 3);
+
+  // 5. 非 launcher/launch.html 来源发送 QLDOCK_CLOSE_LAUNCHER -> 必须拒绝且不关闭/切换标签页
+  const blockedCloseFromWeb = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
+      resolve,
+      contentScriptSender
+    );
+  });
+  assert.equal(blockedCloseFromWeb.ok, false);
+  assert.equal(removedTabs.length, 0);
+  assert.equal(updatedTabs.length, 0);
+
+  const blockedCloseFromPopup = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
+      resolve,
+      { tab: { id: 205 }, url: 'chrome-extension://mock-ext-id/popup/popup.html?tab=1' }
+    );
+  });
+  assert.equal(blockedCloseFromPopup.ok, false);
+  assert.equal(removedTabs.length, 0);
+
+  // 6. 来自 launcher/launch.html 的 QLDOCK_CLOSE_LAUNCHER -> 允许关闭并切回 openerTabId
+  const allowedClose = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 101 },
+      resolve,
+      {
+        tab: { id: 201 },
+        url: 'chrome-extension://mock-ext-id/launcher/launch.html?url=obsidian%3A%2F%2Fopen%3Fvault%3DWork'
+      }
+    );
+  });
+  assert.equal(allowedClose.ok, true);
+  assert.deepEqual(removedTabs, [201]);
+  assert.equal(updatedTabs.length, 1);
+  assert.equal(updatedTabs[0].tabId, 101);
+});
+
+function createMiniDom() {
+  class MiniClassList {
+    constructor(el) {
+      this._el = el;
+      this._set = new Set();
+    }
+    _syncFromString(str) {
+      this._set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+    add(...names) {
+      for (const n of names) if (n) this._set.add(n);
+      this._el._className = Array.from(this._set).join(' ');
+    }
+    remove(...names) {
+      for (const n of names) this._set.delete(n);
+      this._el._className = Array.from(this._set).join(' ');
+    }
+    toggle(name, force) {
+      const next = force === undefined ? !this._set.has(name) : Boolean(force);
+      if (next) this._set.add(name);
+      else this._set.delete(name);
+      this._el._className = Array.from(this._set).join(' ');
+      return next;
+    }
+    contains(name) {
+      return this._set.has(name);
+    }
+  }
+
+  class MiniNode {
+    constructor(tagName) {
+      this.tagName = tagName ? tagName.toUpperCase() : '#FRAGMENT';
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = {};
+      this.style = {};
+      this.listeners = new Map();
+      this._className = '';
+      this.classList = new MiniClassList(this);
+      this._textContent = '';
+      this.value = '';
+      this.checked = false;
+      this.title = '';
+      this.id = '';
+      this.shadowRoot = null;
+      this._attachedShadow = null;
+      this._shadowMode = null;
+    }
+    get className() {
+      return this._className;
+    }
+    set className(val) {
+      this._className = String(val || '');
+      this.classList._syncFromString(this._className);
+    }
+    get textContent() {
+      return this._textContent;
+    }
+    set textContent(val) {
+      this._textContent = String(val ?? '');
+      if (this._textContent === '') {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+      }
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === 'id') this.id = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes[k] ?? null;
+    }
+    appendChild(child) {
+      if (child.tagName === '#FRAGMENT') {
+        const list = child.children.slice();
+        for (const c of list) this.appendChild(c);
+        child.children = [];
+        return child;
+      }
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    addEventListener(type, fn, opts) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push({ fn, once: Boolean(opts && opts.once) });
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      this.listeners.set(type, list.filter((entry) => entry.fn !== fn));
+    }
+    dispatchEvent(event) {
+      const ev = Object.assign(
+        {
+          target: this,
+          currentTarget: this,
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {
+            this._stopped = true;
+          },
+          composedPath() {
+            return [this];
+          }
+        },
+        event
+      );
+      const list = (this.listeners.get(ev.type) || []).slice();
+      for (const entry of list) {
+        if (entry.once) this.removeEventListener(ev.type, entry.fn);
+        entry.fn(ev);
+      }
+      return !ev.defaultPrevented;
+    }
+    click() {
+      return this.dispatchEvent({ type: 'click', isTrusted: false });
+    }
+    focus() {}
+    blur() {}
+    attachShadow(opts) {
+      const root = new MiniNode('#SHADOW-ROOT');
+      this._attachedShadow = root;
+      this._shadowMode = opts && opts.mode;
+      this.shadowRoot = this._shadowMode === 'open' ? root : null;
+      return root;
+    }
+    querySelectorAll(selector) {
+      const results = [];
+      const matches = (node) => {
+        if (selector.startsWith('.')) return node.classList.contains(selector.slice(1));
+        return node.tagName.toLowerCase() === selector.toLowerCase();
+      };
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (matches(c)) results.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return results;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  const documentElement = new MiniNode('html');
+  const body = new MiniNode('body');
+  documentElement.appendChild(body);
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  const document = {
+    documentElement,
+    body,
+    fullscreenElement: null,
+    createElement(tag) {
+      return new MiniNode(tag);
+    },
+    createDocumentFragment() {
+      return new MiniNode('#FRAGMENT');
+    },
+    getElementById(id) {
+      const stack = [documentElement];
+      while (stack.length) {
+        const n = stack.pop();
+        if (n.id === id) return n;
+        for (const c of n.children) stack.push(c);
+      }
+      return null;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      docListeners.set(type, list.filter((f) => f !== fn));
+    },
+    dispatchEvent(event) {
+      for (const fn of (docListeners.get(event.type) || []).slice()) fn(event);
+    }
+  };
+
+  const windowObj = {
+    innerHeight: 800,
+    location: { hostname: 'untrusted.example' },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      winListeners.set(type, list.filter((f) => f !== fn));
+    },
+    dispatchEvent(event) {
+      for (const fn of (winListeners.get(event.type) || []).slice()) fn(event);
+    }
+  };
+  windowObj.top = windowObj;
+  windowObj.self = windowObj;
+  windowObj.window = windowObj;
+
+  return { document, window: windowObj, MiniNode };
+}
+
+test('content/dock.js 使用 closed Shadow DOM 且忽略非受信任事件', () => {
+  const { document, window: win } = createMiniDom();
+  let mountContainer = null;
+  let savedSettingsCalls = 0;
+
+  const sandbox = {
+    document,
+    window: win,
+    top: win,
+    self: win,
+    setTimeout,
+    clearTimeout,
+    QLDock: {
+      PANEL_CSS: '.ql-panel {}',
+      store: {
+        isHostHidden: () => false,
+        saveSettings: async () => {
+          savedSettingsCalls += 1;
+          return {};
+        }
+      },
+      mountPanel(container) {
+        mountContainer = container;
+        return { handleEscape: () => false };
+      }
+    }
+  };
+  sandbox.globalThis = sandbox;
+
+  const dockCode = fs.readFileSync(path.join(ROOT, 'content/dock.js'), 'utf8');
+  vm.runInNewContext(dockCode, sandbox);
+
+  const host = document.getElementById('qldock-extension-host');
+  assert.ok(host, '应挂载 qldock-extension-host');
+  assert.equal(host._shadowMode, 'closed', 'Shadow DOM 必须使用 closed 模式');
+  assert.equal(host.shadowRoot, null, 'host.shadowRoot 对网页脚本必须为 null');
+  assert.ok(mountContainer, 'panel 应挂载在闭源 Shadow DOM 内部的 drawer 中');
+
+  const wrap = host._attachedShadow.querySelector('.ql-dock-wrap');
+  const handleHit = host._attachedShadow.querySelector('.ql-handle-hit');
+  assert.equal(wrap.classList.contains('is-open'), false);
+
+  // 非受信任的点击与拖拽事件不应展开抽屉或写入设置
+  handleHit.dispatchEvent({ type: 'click', isTrusted: false });
+  assert.equal(wrap.classList.contains('is-open'), false);
+
+  handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 100, isTrusted: false });
+  win.dispatchEvent({ type: 'mousemove', clientY: 250, isTrusted: false });
+  win.dispatchEvent({ type: 'mouseup', isTrusted: false });
+  assert.equal(savedSettingsCalls, 0);
+
+  // 受信任的点击应正常展开抽屉，且外部受信任 mousedown 应正常收起
+  handleHit.dispatchEvent({ type: 'click', isTrusted: true });
+  assert.equal(wrap.classList.contains('is-open'), true);
+
+  document.dispatchEvent({
+    type: 'mousedown',
+    isTrusted: false,
+    composedPath: () => [document.body]
+  });
+  assert.equal(wrap.classList.contains('is-open'), true, '非受信任 mousedown 不应收起抽屉');
+
+  document.dispatchEvent({
+    type: 'mousedown',
+    isTrusted: true,
+    composedPath: () => [document.body]
+  });
+  assert.equal(wrap.classList.contains('is-open'), false, '受信任外部 mousedown 应收起抽屉');
+});
+
+test('shared/panel.js 拒绝合成事件（isTrusted: false）触发存储写入与协议拉起，且保留受信任交互', async () => {
+  const { document, window: win, MiniNode } = createMiniDom();
+  let openLinkCalls = 0;
+  let addItemCalls = 0;
+  let saveSettingsCalls = 0;
+  let lastOpenedItem = null;
+
+  const currentItems = [
+    { id: 'ql_1', name: 'Obsidian', url: 'obsidian://open?vault=Work', iconType: 'auto', iconValue: '' }
+  ];
+  let currentSettings = Object.assign({}, store.DEFAULT_SETTINGS, { launchMode: 'relay' });
+
+  const mockStore = {
+    DEFAULT_SETTINGS: store.DEFAULT_SETTINGS,
+    isHostHidden: store.isHostHidden,
+    async loadAll() {
+      return { items: currentItems.slice(), settings: Object.assign({}, currentSettings) };
+    },
+    async saveSettings(partial) {
+      saveSettingsCalls += 1;
+      currentSettings = Object.assign({}, currentSettings, partial);
+      return Object.assign({}, currentSettings);
+    },
+    async addItem(payload) {
+      addItemCalls += 1;
+      const item = Object.assign({ id: 'ql_new_' + addItemCalls }, payload);
+      currentItems.push(item);
+      return { item, items: currentItems.slice() };
+    },
+    async openLink(item) {
+      openLinkCalls += 1;
+      lastOpenedItem = item;
+      return { ok: true, kind: 'custom' };
+    },
+    onChange() {
+      return () => {};
+    }
+  };
+
+  const sandbox = {
+    document,
+    window: win,
+    setTimeout,
+    clearTimeout,
+    QLDock: {
+      protocol,
+      regParser,
+      store: mockStore
+    }
+  };
+  sandbox.globalThis = sandbox;
+
+  const panelCode = fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8');
+  vm.runInNewContext(panelCode, sandbox);
+
+  const container = new MiniNode('div');
+  sandbox.QLDock.mountPanel(container, { mode: 'dock', currentHostname: 'untrusted.example' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 1. 合成事件点击快捷方式卡片不应触发 handleLaunch / openLink
+  const card = container.querySelector('.ql-card');
+  assert.ok(card);
+  card.dispatchEvent({ type: 'click', isTrusted: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(openLinkCalls, 0);
+
+  // 2. 合成事件点击头部“设置”和“新增”按钮不应切换视图或写设置
+  const headerBtns = container.querySelectorAll('.ql-icon-btn');
+  for (const btn of headerBtns) {
+    btn.dispatchEvent({ type: 'click', isTrusted: false });
+  }
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(saveSettingsCalls, 0);
+  assert.equal(container.querySelector('.ql-form'), null);
+
+  // 3. 合成事件在搜索框按 Enter 不应拉起快捷方式
+  const searchInput = container.querySelector('.ql-input');
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', isTrusted: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(openLinkCalls, 0);
+
+  // 4. 受信任点击卡片应正常拉起
+  card.dispatchEvent({ type: 'click', isTrusted: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(openLinkCalls, 1);
+  assert.equal(lastOpenedItem.url, 'obsidian://open?vault=Work');
+
+  // 5. 受信任打开新增表单后，合成 input/submit 事件不应写入存储
+  const addBtn = container.querySelectorAll('.ql-icon-btn').find((b) => b.title === '新增快捷方式');
+  addBtn.dispatchEvent({ type: 'click', isTrusted: true });
+  const form = container.querySelector('.ql-form');
+  assert.ok(form);
+  const inputs = form.querySelectorAll('.ql-input');
+  inputs[0].value = 'CanaryItem';
+  inputs[0].dispatchEvent({ type: 'input', target: inputs[0], isTrusted: false });
+  inputs[1].value = 'canaryproto://ping';
+  inputs[1].dispatchEvent({ type: 'input', target: inputs[1], isTrusted: false });
+  form.dispatchEvent({ type: 'submit', isTrusted: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(addItemCalls, 0);
+
+  // 6. 受信任输入与提交应正常写入存储
+  inputs[0].dispatchEvent({ type: 'input', target: inputs[0], isTrusted: true });
+  inputs[1].dispatchEvent({ type: 'input', target: inputs[1], isTrusted: true });
+  form.dispatchEvent({ type: 'submit', isTrusted: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(addItemCalls, 1);
 });
 
 test('extract-changelog.mjs：从 CHANGELOG.md 精准提取对应版本更新日志', () => {

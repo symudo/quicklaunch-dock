@@ -1,5 +1,6 @@
 'use strict';
 
+const STORAGE_KEY_ITEMS = 'qldock_items_v1';
 const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
 
 const BLOCKED_SCHEMES = new Set([
@@ -131,13 +132,69 @@ function resolveOpenerTabId(sender) {
   });
 }
 
+function getSenderUrl(sender) {
+  if (!sender) return '';
+  if (typeof sender.url === 'string' && sender.url) return sender.url;
+  if (sender.tab && typeof sender.tab.url === 'string' && sender.tab.url) return sender.tab.url;
+  return '';
+}
+
+function isContentScriptSender(sender) {
+  if (!sender || !sender.tab) return false;
+  return /^https?:\/\//i.test(getSenderUrl(sender));
+}
+
+function isLauncherSender(sender) {
+  if (!sender || !sender.tab || typeof sender.tab.id !== 'number') return false;
+  const launcherBase = chrome.runtime.getURL('launcher/launch.html');
+  const senderUrl = getSenderUrl(sender);
+  if (!senderUrl) return false;
+  return (
+    senderUrl === launcherBase ||
+    senderUrl.startsWith(launcherBase + '?') ||
+    senderUrl.startsWith(launcherBase + '#')
+  );
+}
+
+function isSavedShortcutUrl(targetUrl) {
+  return new Promise((resolve) => {
+    try {
+      if (!chrome.storage || !chrome.storage.local) {
+        resolve(false);
+        return;
+      }
+      chrome.storage.local.get([STORAGE_KEY_ITEMS], (res) => {
+        const err = chrome.runtime && chrome.runtime.lastError;
+        if (err) {
+          resolve(false);
+          return;
+        }
+        const items = res && res[STORAGE_KEY_ITEMS];
+        if (!Array.isArray(items)) {
+          resolve(false);
+          return;
+        }
+        resolve(
+          items.some((item) => item && typeof item.url === 'string' && item.url.trim() === targetUrl)
+        );
+      });
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) {
     return false;
   }
 
   if (message.type === 'QLDOCK_CLOSE_LAUNCHER') {
-    const launcherTabId = sender && sender.tab ? sender.tab.id : undefined;
+    if (!isLauncherSender(sender)) {
+      sendResponse({ ok: false, error: '未授权的关闭请求' });
+      return false;
+    }
+    const launcherTabId = sender.tab.id;
     const openerTabId = typeof message.openerTabId === 'number' ? message.openerTabId : undefined;
     closeLauncherTab(launcherTabId, openerTabId).then((res) => sendResponse(res));
     return true;
@@ -153,24 +210,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  resolveOpenerTabId(sender)
-    .then((openerTabId) => {
-      if (check.kind === 'web') {
-        return createTab(check.url, openerTabId).then(() => ({ ok: true, kind: 'web' }));
+  const verifyAllowed = isContentScriptSender(sender)
+    ? isSavedShortcutUrl(check.url)
+    : Promise.resolve(true);
+
+  verifyAllowed
+    .then((allowed) => {
+      if (!allowed) {
+        return { ok: false, error: '链接未保存在快捷方式列表中' };
       }
-      // 自定义 URL 协议：经由扩展同源中转页拉起，并透传 openerTabId 与是否已授权，实现自动关闭切回原网页
-      return isSchemeKnown(check.scheme).then((known) => {
-        const qs = new URLSearchParams();
-        qs.set('url', check.url);
-        qs.set('name', typeof message.name === 'string' ? message.name : '');
-        if (openerTabId !== undefined) {
-          qs.set('openerTabId', String(openerTabId));
+      return resolveOpenerTabId(sender).then((openerTabId) => {
+        if (check.kind === 'web') {
+          return createTab(check.url, openerTabId).then(() => ({ ok: true, kind: 'web' }));
         }
-        if (known) {
-          qs.set('known', '1');
-        }
-        const launchUrl = chrome.runtime.getURL('launcher/launch.html') + '?' + qs.toString();
-        return createTab(launchUrl, openerTabId).then(() => ({ ok: true, kind: 'custom' }));
+        // 自定义 URL 协议：经由扩展同源中转页拉起，并透传 openerTabId 与是否已授权，实现自动关闭切回原网页
+        return isSchemeKnown(check.scheme).then((known) => {
+          const qs = new URLSearchParams();
+          qs.set('url', check.url);
+          qs.set('name', typeof message.name === 'string' ? message.name : '');
+          if (openerTabId !== undefined) {
+            qs.set('openerTabId', String(openerTabId));
+          }
+          if (known) {
+            qs.set('known', '1');
+          }
+          const launchUrl = chrome.runtime.getURL('launcher/launch.html') + '?' + qs.toString();
+          return createTab(launchUrl, openerTabId).then(() => ({ ok: true, kind: 'custom' }));
+        });
       });
     })
     .then((res) => sendResponse(res))

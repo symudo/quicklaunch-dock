@@ -3,6 +3,19 @@
 
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
 
+  function isUntrustedEvent(e) {
+    return Boolean(e && e.isTrusted === false);
+  }
+
+  function onTrusted(target, type, handler, options) {
+    const wrapped = (e) => {
+      if (isUntrustedEvent(e)) return;
+      return handler(e);
+    };
+    target.addEventListener(type, wrapped, options);
+    return wrapped;
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -128,21 +141,21 @@
       }
     }
 
-    panel.addEventListener('dragenter', (e) => {
+    onTrusted(panel, 'dragenter', (e) => {
       if (!isFileDragEvent(e)) return;
       e.preventDefault();
       fileDragDepth += 1;
       setDropOverlayVisible(true);
     });
 
-    panel.addEventListener('dragover', (e) => {
+    onTrusted(panel, 'dragover', (e) => {
       if (!isFileDragEvent(e)) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
       setDropOverlayVisible(true);
     });
 
-    panel.addEventListener('dragleave', (e) => {
+    onTrusted(panel, 'dragleave', (e) => {
       if (!isFileDragEvent(e)) return;
       fileDragDepth = Math.max(0, fileDragDepth - 1);
       if (fileDragDepth === 0) {
@@ -154,7 +167,7 @@
     window.addEventListener('dragend', resetFileDragOverlay);
     window.addEventListener('drop', resetFileDragOverlay);
 
-    panel.addEventListener('drop', (e) => {
+    onTrusted(panel, 'drop', (e) => {
       if (!isFileDragEvent(e)) return;
       e.preventDefault();
       resetFileDragOverlay();
@@ -176,7 +189,7 @@
     regFileInput.setAttribute('data-role', 'reg-file-input');
     container.appendChild(regFileInput);
 
-    regFileInput.addEventListener('change', async (e) => {
+    onTrusted(regFileInput, 'change', async (e) => {
       state.filePicking = false;
       notifyLock();
       const file = e.target.files && e.target.files[0];
@@ -396,7 +409,7 @@
         const backBtn = el('button', 'ql-icon-btn', '✕');
         backBtn.type = 'button';
         backBtn.title = '返回';
-        backBtn.addEventListener('click', () => {
+        onTrusted(backBtn, 'click', () => {
           state.view = 'list';
           state.editingId = null;
           state.confirmDelete = false;
@@ -412,7 +425,7 @@
         );
         layoutBtn.type = 'button';
         layoutBtn.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
-        layoutBtn.addEventListener('click', () => {
+        onTrusted(layoutBtn, 'click', () => {
           runSafe(async () => {
             const nextLayout = state.settings.layout === 'grid' ? 'list' : 'grid';
             state.settings = await store.saveSettings({ layout: nextLayout });
@@ -426,7 +439,7 @@
           const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''), '📌');
           pinBtn.type = 'button';
           pinBtn.title = state.pinned ? '取消固定面板' : '固定展开面板';
-          pinBtn.addEventListener('click', () => {
+          onTrusted(pinBtn, 'click', () => {
             state.pinned = !state.pinned;
             render();
           });
@@ -436,7 +449,7 @@
         const settingsBtn = el('button', 'ql-icon-btn', '⚙');
         settingsBtn.type = 'button';
         settingsBtn.title = '设置与备份';
-        settingsBtn.addEventListener('click', () => {
+        onTrusted(settingsBtn, 'click', () => {
           state.view = 'settings';
           render();
         });
@@ -445,7 +458,7 @@
         const addBtn = el('button', 'ql-icon-btn is-primary', '+');
         addBtn.type = 'button';
         addBtn.title = '新增快捷方式';
-        addBtn.addEventListener('click', () => {
+        onTrusted(addBtn, 'click', () => {
           state.view = 'form';
           state.editingId = null;
           state.confirmDelete = false;
@@ -475,7 +488,7 @@
     function bindDragSort(node, itemId) {
       node.draggable = true;
       node.setAttribute('data-item-id', itemId);
-      node.addEventListener('dragstart', (e) => {
+      onTrusted(node, 'dragstart', (e) => {
         draggedItemId = itemId;
         node.classList.add('is-dragging');
         if (e.dataTransfer) {
@@ -485,16 +498,16 @@
           } catch (_) {}
         }
       });
-      node.addEventListener('dragover', (e) => {
+      onTrusted(node, 'dragover', (e) => {
         if (!draggedItemId || draggedItemId === itemId || isFileDragEvent(e)) return;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
         node.classList.add('is-drag-over');
       });
-      node.addEventListener('dragleave', () => {
+      onTrusted(node, 'dragleave', () => {
         node.classList.remove('is-drag-over');
       });
-      node.addEventListener('drop', (e) => {
+      onTrusted(node, 'drop', (e) => {
         if (!draggedItemId || draggedItemId === itemId || isFileDragEvent(e)) return;
         e.preventDefault();
         e.stopPropagation();
@@ -506,7 +519,7 @@
           refreshListInPlace();
         });
       });
-      node.addEventListener('dragend', () => {
+      onTrusted(node, 'dragend', () => {
         draggedItemId = null;
         node.classList.remove('is-dragging');
         if (itemsHostRef) {
@@ -526,20 +539,20 @@
         input.type = 'search';
         input.placeholder = '搜索名称或协议，按回车直接打开...';
         input.value = state.search;
-        input.addEventListener('focus', () => {
+        onTrusted(input, 'focus', () => {
           state.searchFocused = true;
           notifyLock();
         });
-        input.addEventListener('blur', () => {
+        onTrusted(input, 'blur', () => {
           state.searchFocused = false;
           notifyLock();
         });
-        input.addEventListener('input', (e) => {
+        onTrusted(input, 'input', (e) => {
           state.search = e.target.value;
           notifyLock();
           renderItemsContainer(itemsHost);
         });
-        input.addEventListener('keydown', (e) => {
+        onTrusted(input, 'keydown', (e) => {
           if (e.key === 'Enter') {
             const matched = getFilteredItems();
             if (matched.length > 0) {
@@ -583,7 +596,7 @@
         const btns = el('div', 'ql-empty-actions');
         const addBtn = el('button', 'ql-btn is-primary', '+ 立即添加');
         addBtn.type = 'button';
-        addBtn.addEventListener('click', () => {
+        onTrusted(addBtn, 'click', () => {
           state.view = 'form';
           state.editingId = null;
           render();
@@ -591,12 +604,12 @@
         const regBtn = el('button', 'ql-btn', '导入 .reg');
         regBtn.type = 'button';
         regBtn.title = '导入 Windows 注册表 .reg 文件批量识别自定义协议';
-        regBtn.addEventListener('click', () => {
+        onTrusted(regBtn, 'click', () => {
           openRegImporter('settings');
         });
         const sampleBtn = el('button', 'ql-btn', '填入示例');
         sampleBtn.type = 'button';
-        sampleBtn.addEventListener('click', () => {
+        onTrusted(sampleBtn, 'click', () => {
           runSafe(async () => {
             state.items = await store.addSampleItems();
             showToast('已填入 3 个常用软件示例');
@@ -627,7 +640,7 @@
         filtered.forEach((item) => {
           const row = el('div', 'ql-row');
           row.title = item.name + '\n' + item.url;
-          row.addEventListener('click', () => handleLaunch(item));
+          onTrusted(row, 'click', () => handleLaunch(item));
           if (canDragSort) bindDragSort(row, item.id);
 
           row.appendChild(createAvatarNode(item, protocol));
@@ -640,7 +653,7 @@
           const editBtn = el('button', 'ql-row-edit', '✎');
           editBtn.type = 'button';
           editBtn.title = '编辑';
-          editBtn.addEventListener('click', (e) => {
+          onTrusted(editBtn, 'click', (e) => {
             e.stopPropagation();
             state.view = 'form';
             state.editingId = item.id;
@@ -657,7 +670,7 @@
         filtered.forEach((item) => {
           const card = el('div', 'ql-card');
           card.title = item.name + '\n' + item.url;
-          card.addEventListener('click', () => handleLaunch(item));
+          onTrusted(card, 'click', () => handleLaunch(item));
           if (canDragSort) bindDragSort(card, item.id);
 
           card.appendChild(createAvatarNode(item, protocol));
@@ -666,7 +679,7 @@
           const editBtn = el('button', 'ql-card-edit', '✎');
           editBtn.type = 'button';
           editBtn.title = '编辑';
-          editBtn.addEventListener('click', (e) => {
+          onTrusted(editBtn, 'click', (e) => {
             e.stopPropagation();
             state.view = 'form';
             state.editingId = item.id;
@@ -706,7 +719,7 @@
         regBanner.appendChild(el('span', '', '有导出的 .reg 注册表文件？可一键识别批量导入'));
         const regBtn = el('button', 'ql-btn is-sm', '导入 .reg');
         regBtn.type = 'button';
-        regBtn.addEventListener('click', () => {
+        onTrusted(regBtn, 'click', () => {
           openRegImporter('form');
         });
         regBanner.appendChild(regBtn);
@@ -722,7 +735,7 @@
       nameInput.placeholder = '例如：Obsidian 笔记 / VS Code';
       nameInput.value = formState.name;
       nameInput.required = true;
-      nameInput.addEventListener('input', (e) => {
+      onTrusted(nameInput, 'input', (e) => {
         formState.name = e.target.value;
       });
       nameField.appendChild(nameInput);
@@ -767,7 +780,7 @@
         }
       }
 
-      urlInput.addEventListener('input', (e) => {
+      onTrusted(urlInput, 'input', (e) => {
         formState.url = e.target.value;
         updateUrlBadge();
       });
@@ -793,7 +806,7 @@
           emojiInput.type = 'text';
           emojiInput.placeholder = '输入任意 Emoji，如 📝';
           emojiInput.value = iconDraft.emoji;
-          emojiInput.addEventListener('input', (e) => {
+          onTrusted(emojiInput, 'input', (e) => {
             iconDraft.emoji = e.target.value;
           });
           iconDetailBox.appendChild(emojiInput);
@@ -802,7 +815,7 @@
           QUICK_EMOJIS.forEach((em) => {
             const chip = el('button', 'ql-chip', em);
             chip.type = 'button';
-            chip.addEventListener('click', () => {
+            onTrusted(chip, 'click', () => {
               iconDraft.emoji = em;
               emojiInput.value = em;
             });
@@ -815,7 +828,7 @@
           imgInput.type = 'text';
           imgInput.placeholder = '粘贴图片 URL 或右侧上传本地图';
           imgInput.value = iconDraft.image;
-          imgInput.addEventListener('input', (e) => {
+          onTrusted(imgInput, 'input', (e) => {
             iconDraft.image = e.target.value;
           });
 
@@ -823,7 +836,7 @@
           fileInput.type = 'file';
           fileInput.accept = 'image/*';
           fileInput.className = 'ql-hidden';
-          fileInput.addEventListener('change', async (e) => {
+          onTrusted(fileInput, 'change', async (e) => {
             state.filePicking = false;
             notifyLock();
             const file = e.target.files && e.target.files[0];
@@ -842,7 +855,7 @@
           const uploadBtn = el('button', 'ql-btn is-sm', '上传图');
           uploadBtn.type = 'button';
           uploadBtn.title = mode === 'popup' ? '将在新标签页打开以便选择本地图片' : '选择本地图片并自动压缩';
-          uploadBtn.addEventListener('click', () => {
+          onTrusted(uploadBtn, 'click', () => {
             triggerFilePicker(fileInput, 'form');
           });
 
@@ -856,7 +869,7 @@
       types.forEach((t) => {
         const btn = el('button', 'ql-seg-btn' + (formState.iconType === t.key ? ' is-active' : ''), t.label);
         btn.type = 'button';
-        btn.addEventListener('click', () => {
+        onTrusted(btn, 'click', () => {
           formState.iconType = t.key;
           Array.from(seg.children).forEach((c, idx) => {
             c.classList.toggle('is-active', types[idx].key === t.key);
@@ -880,7 +893,7 @@
         const upBtn = el('button', 'ql-btn is-sm', '↑');
         upBtn.type = 'button';
         upBtn.title = '前移一位';
-        upBtn.addEventListener('click', () => {
+        onTrusted(upBtn, 'click', () => {
           runSafe(async () => {
             const oldIdx = state.items.findIndex((x) => x.id === existing.id);
             state.items = await store.moveItem(existing.id, -1);
@@ -892,7 +905,7 @@
         const downBtn = el('button', 'ql-btn is-sm', '↓');
         downBtn.type = 'button';
         downBtn.title = '后移一位';
-        downBtn.addEventListener('click', () => {
+        onTrusted(downBtn, 'click', () => {
           runSafe(async () => {
             const oldIdx = state.items.findIndex((x) => x.id === existing.id);
             state.items = await store.moveItem(existing.id, 1);
@@ -903,7 +916,7 @@
 
         const delBtn = el('button', 'ql-btn is-sm is-danger', state.confirmDelete ? '确认删除' : '删除');
         delBtn.type = 'button';
-        delBtn.addEventListener('click', () => {
+        onTrusted(delBtn, 'click', () => {
           if (!state.confirmDelete) {
             state.confirmDelete = true;
             delBtn.textContent = '确认删除';
@@ -927,7 +940,7 @@
 
       const cancelBtn = el('button', 'ql-btn', '取消');
       cancelBtn.type = 'button';
-      cancelBtn.addEventListener('click', () => {
+      onTrusted(cancelBtn, 'click', () => {
         state.view = 'list';
         state.editingId = null;
         state.confirmDelete = false;
@@ -946,6 +959,7 @@
 
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (isUntrustedEvent(e)) return;
         const name = formState.name.trim();
         const urlCheck = protocol.validateUrl(formState.url);
         if (!name) {
@@ -1018,7 +1032,7 @@
         optionsList.forEach((opt) => {
           const btn = el('button', 'ql-seg-btn' + (currentValue === opt.value ? ' is-active' : ''), opt.label);
           btn.type = 'button';
-          btn.addEventListener('click', () => {
+          onTrusted(btn, 'click', () => {
             runSafe(() => onSelect(opt.value));
           });
           seg.appendChild(btn);
@@ -1093,7 +1107,7 @@
         const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
         resetBtn.type = 'button';
         resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
-        resetBtn.addEventListener('click', () => {
+        onTrusted(resetBtn, 'click', () => {
           runSafe(async () => {
             await store.clearKnownSchemes();
             showToast('已重置授权记录，下次打开协议将停留引导勾选');
@@ -1118,7 +1132,7 @@
             isHiddenNow ? `在 ${currentHostname} 恢复显示` : `在 ${currentHostname} 隐藏边缘栏`
           );
           toggleSiteBtn.type = 'button';
-          toggleSiteBtn.addEventListener('click', () => {
+          onTrusted(toggleSiteBtn, 'click', () => {
             runSafe(async () => {
               state.settings = await store.toggleHiddenHost(currentHostname);
               notifySettings();
@@ -1142,7 +1156,7 @@
             const rmBtn = el('button', 'ql-host-remove', '×');
             rmBtn.type = 'button';
             rmBtn.title = `取消隐藏 ${h}`;
-            rmBtn.addEventListener('click', () => {
+            onTrusted(rmBtn, 'click', () => {
               runSafe(async () => {
                 state.settings = await store.toggleHiddenHost(h, false);
                 notifySettings();
@@ -1171,13 +1185,13 @@
         mode === 'popup'
           ? '将在新标签页打开以便选择 .reg 文件'
           : '支持 URL 协议管理器与 Windows regedit 导出的 .reg 文件';
-      importRegBtn.addEventListener('click', () => {
+      onTrusted(importRegBtn, 'click', () => {
         openRegImporter('settings');
       });
 
       const exportBtn = el('button', 'ql-btn is-sm', '导出 JSON');
       exportBtn.type = 'button';
-      exportBtn.addEventListener('click', () => {
+      onTrusted(exportBtn, 'click', () => {
         const payload = store.buildExportPayload(state.items, state.settings);
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
@@ -1196,7 +1210,7 @@
       importInput.type = 'file';
       importInput.accept = '.json,application/json';
       importInput.className = 'ql-hidden';
-      importInput.addEventListener('change', async (e) => {
+      onTrusted(importInput, 'change', async (e) => {
         state.filePicking = false;
         notifyLock();
         const file = e.target.files && e.target.files[0];
@@ -1222,13 +1236,13 @@
       const importBtn = el('button', 'ql-btn is-sm', '导入 JSON');
       importBtn.type = 'button';
       importBtn.title = mode === 'popup' ? '将在新标签页打开以便选择备份文件' : '从 JSON 备份文件导入';
-      importBtn.addEventListener('click', () => {
+      onTrusted(importBtn, 'click', () => {
         triggerFilePicker(importInput, 'settings');
       });
 
       const sampleBtn = el('button', 'ql-btn is-sm', '添加示例');
       sampleBtn.type = 'button';
-      sampleBtn.addEventListener('click', () => {
+      onTrusted(sampleBtn, 'click', () => {
         runSafe(async () => {
           state.items = await store.addSampleItems();
           showToast('已添加常用软件示例');
@@ -1275,7 +1289,7 @@
 
       const toggleAllBtn = el('button', 'ql-btn is-sm', '全选/反选');
       toggleAllBtn.type = 'button';
-      toggleAllBtn.addEventListener('click', () => {
+      onTrusted(toggleAllBtn, 'click', () => {
         const allSelected = draft.entries.every((x) => x.selected);
         draft.entries.forEach((x) => {
           x.selected = !allSelected;
@@ -1302,7 +1316,7 @@
         checkbox.type = 'checkbox';
         checkbox.className = 'ql-reg-check';
         checkbox.checked = entry.selected;
-        checkbox.addEventListener('change', (e) => {
+        onTrusted(checkbox, 'change', (e) => {
           entry.selected = e.target.checked;
           updateSubmitLabel();
         });
@@ -1325,7 +1339,7 @@
         nameInput.maxLength = 40;
         nameInput.value = entry.name;
         nameInput.placeholder = '显示名称';
-        nameInput.addEventListener('input', (e) => {
+        onTrusted(nameInput, 'input', (e) => {
           entry.name = e.target.value;
         });
         nameRow.appendChild(iconPreview);
@@ -1335,7 +1349,7 @@
         urlInput.type = 'text';
         urlInput.value = entry.url;
         urlInput.placeholder = '协议链接（可追加参数）';
-        urlInput.addEventListener('input', (e) => {
+        onTrusted(urlInput, 'input', (e) => {
           entry.url = e.target.value;
         });
 
@@ -1361,14 +1375,14 @@
       const footer = el('div', 'ql-form-footer');
       const rePickBtn = el('button', 'ql-btn is-sm', '重选文件');
       rePickBtn.type = 'button';
-      rePickBtn.addEventListener('click', () => {
+      onTrusted(rePickBtn, 'click', () => {
         openRegImporter('settings');
       });
 
       const rightGroup = el('div', 'ql-form-footer-group');
       const cancelBtn = el('button', 'ql-btn', '取消');
       cancelBtn.type = 'button';
-      cancelBtn.addEventListener('click', () => {
+      onTrusted(cancelBtn, 'click', () => {
         state.regDraft = null;
         state.view = 'list';
         render();
@@ -1377,7 +1391,7 @@
       submitBtn = el('button', 'ql-btn is-primary', '导入所选');
       submitBtn.type = 'button';
       updateSubmitLabel();
-      submitBtn.addEventListener('click', () => {
+      onTrusted(submitBtn, 'click', () => {
         const selectedEntries = draft.entries.filter((x) => x.selected);
         if (selectedEntries.length === 0) {
           showToast('请至少勾选一个协议');
@@ -1468,6 +1482,7 @@
     }
 
     function onPanelKeydown(e) {
+      if (isUntrustedEvent(e)) return;
       if (e.key === 'Escape' && handleEscape()) {
         e.stopPropagation();
       }
