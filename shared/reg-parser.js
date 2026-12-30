@@ -7,6 +7,30 @@
     { prefix: 'HKEY_CLASSES_ROOT\\', scope: 'HKCR' }
   ];
 
+  const IGNORED_CLASS_ROOTS = new Set([
+    'clsid',
+    'interface',
+    'typelib',
+    'appid',
+    'wow6432node',
+    'systemfileassociations',
+    'directory',
+    'drive',
+    'folder',
+    'allfilesystemobjects',
+    'applications',
+    'mime',
+    'installer',
+    'directshow',
+    'activatableclasses',
+    'extensions',
+    'packagedcom'
+  ]);
+
+  const UTF16LE_DECODER = new TextDecoder('utf-16le');
+  const UTF16BE_DECODER = new TextDecoder('utf-16be');
+  const UTF8_DECODER = new TextDecoder('utf-8');
+
   const SCHEME_EMOJI_MAP = {
     vscode: '💻',
     'vscode-insiders': '💻',
@@ -83,15 +107,15 @@
 
     // UTF-16LE BOM (Windows regedit & url-protocol-manager 默认导出格式)
     if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-      return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+      return UTF16LE_DECODER.decode(bytes.subarray(2));
     }
     // UTF-16BE BOM
     if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-      return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+      return UTF16BE_DECODER.decode(bytes.subarray(2));
     }
     // UTF-8 BOM
     if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-      return new TextDecoder('utf-8').decode(bytes.subarray(3));
+      return UTF8_DECODER.decode(bytes.subarray(3));
     }
     // 兜底检测无 BOM 的 UTF-16LE（前若干字节奇数位普遍为 0x00）
     if (bytes.length >= 8) {
@@ -101,13 +125,14 @@
         if (bytes[i] === 0) zeroOdd++;
       }
       if (zeroOdd >= Math.floor(sample / 2) * 0.75) {
-        return new TextDecoder('utf-16le').decode(bytes);
+        return UTF16LE_DECODER.decode(bytes);
       }
     }
-    return new TextDecoder('utf-8').decode(bytes);
+    return UTF8_DECODER.decode(bytes);
   }
 
   function unescapeRegString(str) {
+    if (str.indexOf('\\') === -1) return str;
     let out = '';
     for (let i = 0; i < str.length; i++) {
       if (str[i] === '\\' && i + 1 < str.length) {
@@ -132,7 +157,7 @@
     }
     if (bytes.length < 2) return '';
     const evenLen = bytes.length - (bytes.length % 2);
-    const decoded = new TextDecoder('utf-16le').decode(bytes.subarray(0, evenLen));
+    const decoded = UTF16LE_DECODER.decode(bytes.subarray(0, evenLen));
     return decoded.replace(/\u0000+$/, '');
   }
 
@@ -157,14 +182,19 @@
     const scheme = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
     const relSubPath = slashIdx >= 0 ? rest.slice(slashIdx + 1) : '';
 
-    // 排除文件扩展名（如 .txt）与非法 scheme 名称
+    // 排除文件扩展名（如 .txt）、非法 scheme 名称以及标准 Windows 非协议容器根键
     if (!scheme || scheme.startsWith('.') || !/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(scheme)) {
+      return null;
+    }
+    const schemeLower = scheme.toLowerCase();
+    if (IGNORED_CLASS_ROOTS.has(schemeLower)) {
       return null;
     }
 
     return {
       scope: matched.scope,
       scheme,
+      schemeLower,
       relSubPath
     };
   }
@@ -250,103 +280,174 @@
     return (scheme.charAt(0).toUpperCase() + scheme.slice(1)).slice(0, 40);
   }
 
-  function parseRegText(text) {
-    const normalized = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    const rawLines = normalized.split('\n');
+  function isRelevantValueLine(t, relLower) {
+    if (t.startsWith('@=')) return true;
+    if (t.charCodeAt(0) !== 34) return false;
+    if (t.charCodeAt(1) === 34) return true;
+    if (relLower !== '') return false;
+    if (t.length < 14) return false;
+    const c1 = t.charCodeAt(1);
+    if (c1 !== 85 && c1 !== 117) return false;
+    return t.slice(1, 14).toLowerCase() === 'url protocol"';
+  }
 
-    // 合并反斜杠续行（常见于 hex(2): 等多行值）
-    const lines = [];
-    let pending = '';
-    for (let rawLine of rawLines) {
-      if (pending) {
-        rawLine = rawLine.replace(/^[ \t]+/, '');
+  function applyValueLine(t, current) {
+    if (!isRelevantValueLine(t, current.relLower)) return;
+    const val = parseValueLine(t);
+    if (!val) return;
+
+    if (val.kind === 'delete') {
+      if (current.relLower === '' && val.name.toLowerCase() === 'url protocol') {
+        current.grp.hasMarker = false;
       }
-      const trimmedRight = rawLine.replace(/[ \t]+$/, '');
-      const trimmed = rawLine.trim();
-      if (trimmedRight.endsWith('\\') && !trimmed.startsWith('[') && !trimmed.startsWith(';')) {
-        pending += trimmedRight.slice(0, -1);
-        continue;
+      return;
+    }
+
+    if (current.relLower === '') {
+      if (val.name.toLowerCase() === 'url protocol') {
+        current.grp.hasMarker = true;
+      } else if (val.name === '' && (val.kind === 'sz' || val.kind === 'expand_sz')) {
+        if (!current.grp.description && val.value) {
+          current.grp.description = val.value;
+        }
       }
-      if (pending) {
-        lines.push(pending + rawLine);
-        pending = '';
-      } else {
-        lines.push(rawLine);
+    } else if (current.relLower === 'shell\\open\\command') {
+      if (val.name === '' && (val.kind === 'sz' || val.kind === 'expand_sz')) {
+        if (!current.grp.command && val.value) {
+          current.grp.command = val.value;
+        }
       }
     }
-    if (pending) lines.push(pending);
+  }
+
+  function parseRegText(text) {
+    let src = String(text || '');
+    if (src.indexOf('\n') === -1 && src.indexOf('\r') !== -1) {
+      src = src.replace(/\r/g, '\n');
+    }
 
     const groupsMap = new Map();
     let current = null;
     let skippedKeys = 0;
+    let pending = '';
+    let skipContinuation = false;
 
-    for (const line of lines) {
-      const t = line.trim();
-      if (
-        !t ||
-        t.startsWith(';') ||
-        /^WINDOWS REGISTRY EDITOR/i.test(t) ||
-        /^REGEDIT4$/i.test(t)
-      ) {
+    function handleSectionHeader(t) {
+      const secPath = t.slice(1, -1).trim();
+      if (secPath.startsWith('-')) {
+        current = null;
+        skippedKeys++;
+        return;
+      }
+      const classified = classifySectionPath(secPath);
+      if (!classified) {
+        current = null;
+        skippedKeys++;
+        return;
+      }
+      const key = `${classified.scope}:${classified.schemeLower}`;
+      let grp = groupsMap.get(key);
+      if (!grp) {
+        grp = {
+          scope: classified.scope,
+          scheme: classified.scheme,
+          hasMarker: false,
+          description: '',
+          command: '',
+          sectionCount: 0
+        };
+        groupsMap.set(key, grp);
+      }
+      grp.sectionCount++;
+      const relLower = classified.relSubPath.toLowerCase();
+      current =
+        relLower === '' || relLower === 'shell\\open\\command'
+          ? { grp, relLower }
+          : null;
+    }
+
+    const len = src.length;
+    let pos = 0;
+
+    while (pos < len) {
+      const nl = src.indexOf('\n', pos);
+      let end = nl === -1 ? len : nl;
+      if (end > pos && src.charCodeAt(end - 1) === 13) {
+        end--;
+      }
+      const nextPos = nl === -1 ? len : nl + 1;
+
+      if (!current) {
+        let i = pos;
+        while (i < end && (src.charCodeAt(i) === 32 || src.charCodeAt(i) === 9)) {
+          i++;
+        }
+        if (i < end && src.charCodeAt(i) === 91) {
+          const t = src.slice(i, end).trim();
+          if (t.endsWith(']')) {
+            handleSectionHeader(t);
+          }
+        }
+        pos = nextPos;
+        continue;
+      }
+
+      let rawLine = src.slice(pos, end);
+      pos = nextPos;
+
+      if (skipContinuation) {
+        const trimmedRight = rawLine.replace(/[ \t]+$/, '');
+        if (!trimmedRight.endsWith('\\')) {
+          skipContinuation = false;
+        }
+        continue;
+      }
+
+      if (pending) {
+        rawLine = rawLine.replace(/^[ \t]+/, '');
+        const trimmedRight = rawLine.replace(/[ \t]+$/, '');
+        if (trimmedRight.endsWith('\\')) {
+          pending += trimmedRight.slice(0, -1);
+          continue;
+        }
+        const fullLine = (pending + rawLine).trim();
+        pending = '';
+        if (fullLine) {
+          applyValueLine(fullLine, current);
+        }
+        continue;
+      }
+
+      const t = rawLine.trim();
+      if (!t || t.startsWith(';')) {
         continue;
       }
 
       if (t.startsWith('[') && t.endsWith(']')) {
-        const secPath = t.slice(1, -1).trim();
-        if (secPath.startsWith('-')) {
-          current = null;
-          skippedKeys++;
-          continue;
-        }
-        const classified = classifySectionPath(secPath);
-        if (!classified) {
-          current = null;
-          skippedKeys++;
-          continue;
-        }
-        const key = `${classified.scope}:${classified.scheme.toLowerCase()}`;
-        let grp = groupsMap.get(key);
-        if (!grp) {
-          grp = {
-            scope: classified.scope,
-            scheme: classified.scheme,
-            hasMarker: false,
-            description: '',
-            command: '',
-            sectionCount: 0
-          };
-          groupsMap.set(key, grp);
-        }
-        grp.sectionCount++;
-        current = { grp, relLower: classified.relSubPath.toLowerCase() };
+        handleSectionHeader(t);
         continue;
       }
 
-      if (!current) continue;
-      const val = parseValueLine(t);
-      if (!val) continue;
-
-      if (val.kind === 'delete') {
-        if (current.relLower === '' && val.name.toLowerCase() === 'url protocol') {
-          current.grp.hasMarker = false;
+      const trimmedRight = rawLine.replace(/[ \t]+$/, '');
+      if (!isRelevantValueLine(t, current.relLower)) {
+        if (trimmedRight.endsWith('\\')) {
+          skipContinuation = true;
         }
         continue;
       }
 
-      if (current.relLower === '') {
-        if (val.name.toLowerCase() === 'url protocol') {
-          current.grp.hasMarker = true;
-        } else if (val.name === '' && (val.kind === 'sz' || val.kind === 'expand_sz')) {
-          if (!current.grp.description && val.value) {
-            current.grp.description = val.value;
-          }
-        }
-      } else if (current.relLower === 'shell\\open\\command') {
-        if (val.name === '' && (val.kind === 'sz' || val.kind === 'expand_sz')) {
-          if (!current.grp.command && val.value) {
-            current.grp.command = val.value;
-          }
-        }
+      if (trimmedRight.endsWith('\\')) {
+        pending = trimmedRight.slice(0, -1);
+        continue;
+      }
+
+      applyValueLine(t, current);
+    }
+
+    if (pending && current) {
+      const fullLine = pending.trim();
+      if (fullLine) {
+        applyValueLine(fullLine, current);
       }
     }
 

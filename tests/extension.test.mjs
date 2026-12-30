@@ -782,6 +782,99 @@ test('reg-parser.js：解析 url-protocol-manager 导出的 UTF-16LE BOM .reg �
   assert.equal(batchRes.items.length, 3);
 });
 
+test('reg-parser.js：过滤 CLSID/Interface/TypeLib 容器子树、非命令子键与多行 hex(2) 续行且 skippedKeys 计数一致', () => {
+  const ignoredHex = encodeHexUtf16Z('%SystemRoot%\\System32\\shell32.dll');
+  const ignoredHalf = Math.floor(ignoredHex.length / 2);
+  const ignoredComma = ignoredHex.indexOf(',', ignoredHalf);
+  const splitIgnoredHex =
+    ignoredHex.slice(0, ignoredComma + 1) + '\\\r\n  ' + ignoredHex.slice(ignoredComma + 1);
+
+  const cmdHex = encodeHexUtf16Z('"%LocalAppData%\\Programs\\MyCli\\MyCli.exe" "%1"');
+  const cmdHalf = Math.floor(cmdHex.length / 2);
+  const cmdComma = cmdHex.indexOf(',', cmdHalf);
+  const splitCmdHex =
+    cmdHex.slice(0, cmdComma + 1) + '\\\r\n  ' + cmdHex.slice(cmdComma + 1);
+
+  const sampleReg = [
+    'Windows Registry Editor Version 5.00',
+    '',
+    // 标准 Windows 非协议容器根键（CLSID / Interface / TypeLib / AppID / WOW6432Node）共 5 个节
+    '[HKEY_CLASSES_ROOT\\CLSID\\{00000000-0000-0000-0000-000000000001}\\InprocServer32]',
+    `@=hex(2):${splitIgnoredHex}`,
+    '"ThreadingModel"="Apartment"',
+    '',
+    '[HKEY_CLASSES_ROOT\\Interface\\{00000000-0000-0000-0000-000000000002}]',
+    '@="IMockInterface"',
+    '',
+    '[HKEY_CLASSES_ROOT\\TypeLib\\{00000000-0000-0000-0000-000000000003}\\1.0]',
+    '@="Mock Type Library"',
+    '',
+    '[HKEY_LOCAL_MACHINE\\Software\\Classes\\AppID\\{00000000-0000-0000-0000-000000000004}]',
+    '@="MockAppId"',
+    '',
+    '[HKEY_CLASSES_ROOT\\WOW6432Node\\CLSID\\{00000000-0000-0000-0000-000000000005}]',
+    '"URL Protocol"=""',
+    '',
+    // 非协议普通键及其多层嵌套子键（共 3 个节，应全部计入 skippedKeys）
+    '[HKEY_CLASSES_ROOT\\CustomDocType]',
+    '@="Custom Document"',
+    '',
+    '[HKEY_CLASSES_ROOT\\CustomDocType\\DefaultIcon]',
+    `@=hex(2):${splitIgnoredHex}`,
+    '',
+    '[HKEY_CLASSES_ROOT\\CustomDocType\\shell\\open\\command]',
+    '@="\\"C:\\\\Apps\\\\Viewer.exe\\" \\"%1\\""',
+    '',
+    // 有效协议：根键含无关多行 hex(2) 值，随后为大小写混合的 URL Protocol 标记与嵌套非命令子键
+    '[HKEY_CLASSES_ROOT\\mycli]',
+    `"IgnoredExpand"=hex(2):${splitIgnoredHex}`,
+    '"url protocol"=""',
+    '@="URL:My CLI Tool Protocol"',
+    '',
+    '[HKEY_CLASSES_ROOT\\mycli\\DefaultIcon]',
+    '@="C:\\\\Programs\\\\MyCli\\\\MyCli.exe,0"',
+    '',
+    '[HKEY_CLASSES_ROOT\\mycli\\shell\\open]',
+    '"FriendlyAppName"="MyCli"',
+    '',
+    '[HKEY_CLASSES_ROOT\\mycli\\shell\\open\\command]',
+    `"IgnoredCmdMeta"=hex(2):${splitIgnoredHex}`,
+    `@=hex(2):${splitCmdHex}`,
+    '',
+    // 有效协议在根键撤销 "URL Protocol"=-，其根键与子键（共 2 个节）应全部计入 skippedKeys
+    '[HKEY_CURRENT_USER\\Software\\Classes\\revokedcli]',
+    '"URL Protocol"=""',
+    '"URL Protocol"=-',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\revokedcli\\DefaultIcon]',
+    '@="C:\\\\Programs\\\\Revoked\\\\app.exe,0"'
+  ].join('\r\n');
+
+  const parsed = regParser.parseRegBuffer(encodeUtf16LeWithBom(sampleReg));
+
+  assert.equal(parsed.protocols.length, 1);
+  assert.deepEqual(
+    {
+      scheme: parsed.protocols[0].scheme,
+      url: parsed.protocols[0].url,
+      name: parsed.protocols[0].name,
+      description: parsed.protocols[0].description,
+      command: parsed.protocols[0].command,
+      scope: parsed.protocols[0].scope
+    },
+    {
+      scheme: 'mycli',
+      url: 'mycli://',
+      name: 'My CLI Tool',
+      description: 'URL:My CLI Tool Protocol',
+      command: '"%LocalAppData%\\Programs\\MyCli\\MyCli.exe" "%1"',
+      scope: 'HKCR'
+    }
+  );
+  // 5 个容器子树节 + 3 个 CustomDocType 节 + 2 个 revokedcli 节 = 10
+  assert.equal(parsed.skippedKeys, 10);
+});
+
 test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts/build.mjs')], { cwd: ROOT });
 
