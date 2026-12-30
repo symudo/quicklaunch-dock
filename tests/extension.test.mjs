@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { extractVersionNotes } from '../scripts/extract-changelog.mjs';
+import { runContrastCheck } from '../scripts/check-contrast.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(process.cwd());
@@ -511,4 +512,34 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   const builtFfManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
+});
+
+test('无障碍对比度校验：light/dark 文本 (>=4.5:1) 与 UI 边框/焦点环 (>=3.0:1) 且无未定义 CSS 变量', () => {
+  const { results, failures } = runContrastCheck(ROOT);
+  assert.ok(results.length >= 50, '应包含完整的亮暗主题对比度检查项');
+  assert.deepEqual(failures, [], `存在对比度或未定义变量问题:\n${failures.join('\n')}`);
+});
+
+test('无障碍结构与样式约束：landmarks、live regions、focus-visible 与 24px 最小触控目标', () => {
+  const popupHtml = fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8');
+  const launchHtml = fs.readFileSync(path.join(ROOT, 'launcher/launch.html'), 'utf8');
+  const launchJs = fs.readFileSync(path.join(ROOT, 'launcher/launch.js'), 'utf8');
+  const dockJs = fs.readFileSync(path.join(ROOT, 'content/dock.js'), 'utf8');
+  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+
+  assert.match(popupHtml, /<main\s+id="app"/, 'popup/popup.html 应使用 <main id="app">');
+  assert.match(launchHtml, /<main\s+class="card">/, 'launcher/launch.html 应使用 <main class="card">');
+  assert.match(launchHtml, /class="icon"\s+aria-hidden="true"/, 'launcher 装饰图标应标记 aria-hidden="true"');
+  assert.match(launchHtml, /id="status"[^>]*role="status"[^>]*aria-live="polite"/, '#status 应具备 status live region');
+  assert.match(launchJs, /statusEl\.setAttribute\('role',\s*'alert'\)/, '无效 URL 报错应切换为 role="alert"');
+
+  assert.equal(/\.ql-input\s*\{[^}]*outline\s*:\s*none/i.test(PANEL_CSS), false, '.ql-input 不得移除 outline');
+  assert.match(PANEL_CSS, /:focus-visible\s*\{[^}]*outline:/, 'shared/styles.js 应定义 :focus-visible 焦点轮廓');
+  assert.match(PANEL_CSS, /\.ql-card-edit\s*\{[^}]*min-width:\s*24px;[^}]*min-height:\s*24px;/, '.ql-card-edit 应满足 24x24px');
+  assert.match(PANEL_CSS, /\.ql-host-remove\s*\{[^}]*min-width:\s*24px;[^}]*min-height:\s*24px;/, '.ql-host-remove 应满足 24x24px');
+  assert.match(PANEL_CSS, /\.ql-handle-hit\s*\{[^}]*min-width:\s*24px;/, '.ql-handle-hit 宽度应至少 24px');
+
+  assert.match(dockJs, /document\.createElement\('button'\)/, 'dock handleHit 应为原生 button');
+  assert.match(dockJs, /ArrowUp/, 'dock handleHit 应支持 ArrowUp 键盘调节');
+  assert.match(dockJs, /ArrowDown/, 'dock handleHit 应支持 ArrowDown 键盘调节');
 });

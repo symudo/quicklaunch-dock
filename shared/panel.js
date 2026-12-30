@@ -2,12 +2,57 @@
   'use strict';
 
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
+  let panelInstanceCounter = 0;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
+  }
+
+  function createIconButton(config) {
+    const opts = config || {};
+    const label = typeof opts.label === 'string' ? opts.label.trim() : '';
+    if (!label) {
+      throw new Error('createIconButton requires a non-empty aria-label');
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    if (opts.className) btn.className = opts.className;
+    btn.setAttribute('aria-label', label);
+    btn.title = typeof opts.title === 'string' && opts.title.trim() ? opts.title : label;
+    if (typeof opts.pressed === 'boolean') {
+      btn.setAttribute('aria-pressed', opts.pressed ? 'true' : 'false');
+    }
+    if (opts.disabled) {
+      btn.disabled = true;
+    }
+    const glyphSpan = el('span', '', opts.glyph !== undefined ? opts.glyph : '');
+    glyphSpan.setAttribute('aria-hidden', 'true');
+    btn._glyphSpan = glyphSpan;
+    btn.appendChild(glyphSpan);
+    if (typeof opts.onClick === 'function') {
+      btn.addEventListener('click', opts.onClick);
+    }
+    return btn;
+  }
+
+  function updateIconButton(btn, config) {
+    if (!btn || !config) return;
+    if (config.glyph !== undefined && btn._glyphSpan) {
+      btn._glyphSpan.textContent = config.glyph;
+    }
+    if (typeof config.label === 'string' && config.label.trim()) {
+      const label = config.label.trim();
+      btn.setAttribute('aria-label', label);
+      btn.title = typeof config.title === 'string' && config.title.trim() ? config.title : label;
+    } else if (typeof config.title === 'string') {
+      btn.title = config.title;
+    }
+    if (typeof config.pressed === 'boolean') {
+      btn.setAttribute('aria-pressed', config.pressed ? 'true' : 'false');
+    }
   }
 
   function resizeImageToDataUrl(file, maxSize) {
@@ -75,6 +120,74 @@
     const protocol = global.QLDock.protocol;
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
+    const panelUid = 'qlp' + (++panelInstanceCounter);
+    let idSeq = 0;
+
+    function nextId(prefix) {
+      idSeq += 1;
+      return `${panelUid}-${prefix}-${idSeq}`;
+    }
+
+    function createLabeledInput(config) {
+      const opts = config || {};
+      const inputId = opts.id || nextId(opts.idPrefix || 'input');
+      const label = el('label', opts.srOnlyLabel ? 'ql-sr-only' : 'ql-label');
+      label.setAttribute('for', inputId);
+      if (opts.extraLabelEl) {
+        label.appendChild(el('span', '', opts.labelText || ''));
+        label.appendChild(opts.extraLabelEl);
+      } else {
+        label.textContent = opts.labelText || '';
+      }
+
+      const input = document.createElement('input');
+      input.id = inputId;
+      input.type = opts.type || 'text';
+      if (opts.inputClassName) input.className = opts.inputClassName;
+      if (opts.placeholder) input.placeholder = opts.placeholder;
+      if (opts.value !== undefined && opts.value !== null) input.value = opts.value;
+      if (typeof opts.checked === 'boolean') input.checked = opts.checked;
+      if (typeof opts.maxLength === 'number') input.maxLength = opts.maxLength;
+      if (opts.required) input.required = true;
+
+      return { label, input, id: inputId };
+    }
+
+    function createSegmentedGroup(config) {
+      const opts = config || {};
+      const headingId = nextId('seg-label');
+      const labelEl = el('div', 'ql-label', opts.labelText || '');
+      labelEl.id = headingId;
+
+      const groupEl = el('div', 'ql-seg' + (opts.isTwo ? ' is-two' : ''));
+      groupEl.setAttribute('role', 'group');
+      groupEl.setAttribute('aria-labelledby', headingId);
+
+      const optionsList = Array.isArray(opts.options) ? opts.options : [];
+      const buttons = optionsList.map((opt) => {
+        const isActive = opts.currentValue === opt.value;
+        const btn = el('button', 'ql-seg-btn' + (isActive ? ' is-active' : ''), opt.label);
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        btn.addEventListener('click', () => {
+          if (typeof opts.onSelect === 'function') {
+            opts.onSelect(opt.value);
+          }
+        });
+        groupEl.appendChild(btn);
+        return { value: opt.value, btn };
+      });
+
+      function setValue(nextValue) {
+        buttons.forEach(({ value, btn }) => {
+          const active = value === nextValue;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+
+      return { labelEl, groupEl, buttons, setValue };
+    }
 
     let state = {
       items: [],
@@ -103,6 +216,13 @@
       'ql-panel' + (mode === 'popup' ? ' is-popup' : mode === 'tab' ? ' is-tab' : '');
     const panel = el('div', panelClass);
     container.appendChild(panel);
+
+    // 持久化在 panel 壳体上的 live region，视图切换时不销毁，保证读屏器稳定播报
+    const toastEl = el('div', 'ql-toast is-empty');
+    toastEl.setAttribute('role', 'status');
+    toastEl.setAttribute('aria-live', 'polite');
+    toastEl.setAttribute('aria-atomic', 'true');
+    panel.appendChild(toastEl);
 
     const dropOverlay = el('div', 'ql-drop-overlay ql-hidden');
     dropOverlay.appendChild(el('div', '', '松手导入 .reg 协议文件'));
@@ -307,15 +427,14 @@
       }, 2200);
     }
 
-    let toastEl = null;
     function renderToastOnly() {
       if (!toastEl) return;
       if (state.toast) {
         toastEl.textContent = state.toast;
-        toastEl.classList.remove('ql-hidden');
+        toastEl.classList.remove('is-empty');
       } else {
         toastEl.textContent = '';
-        toastEl.classList.add('ql-hidden');
+        toastEl.classList.add('is-empty');
       }
     }
 
@@ -372,10 +491,11 @@
     }
 
     function renderHeader() {
-      const header = el('div', 'ql-header');
+      const header = el('header', 'ql-header');
 
       const brand = el('div', 'ql-brand');
       const dot = el('span', 'ql-brand-dot', '⚡');
+      dot.setAttribute('aria-hidden', 'true');
       const titleText =
         state.view === 'form'
           ? state.editingId
@@ -386,70 +506,79 @@
           : state.view === 'reg-import'
           ? '从 .reg 批量导入'
           : 'QuickLaunch';
+      const titleTag = mode === 'dock' ? 'h2' : 'h1';
       brand.appendChild(dot);
-      brand.appendChild(el('span', '', titleText));
+      brand.appendChild(el(titleTag, 'ql-brand-title', titleText));
       header.appendChild(brand);
 
       const actions = el('div', 'ql-header-actions');
 
       if (state.view !== 'list') {
-        const backBtn = el('button', 'ql-icon-btn', '✕');
-        backBtn.type = 'button';
-        backBtn.title = '返回';
-        backBtn.addEventListener('click', () => {
-          state.view = 'list';
-          state.editingId = null;
-          state.confirmDelete = false;
-          state.regDraft = null;
-          render();
+        const backBtn = createIconButton({
+          className: 'ql-icon-btn',
+          glyph: '✕',
+          label: '返回',
+          onClick: () => {
+            state.view = 'list';
+            state.editingId = null;
+            state.confirmDelete = false;
+            state.regDraft = null;
+            render();
+          }
         });
         actions.appendChild(backBtn);
       } else {
-        const layoutBtn = el(
-          'button',
-          'ql-icon-btn',
-          state.settings.layout === 'grid' ? '☰' : '⊞'
-        );
-        layoutBtn.type = 'button';
-        layoutBtn.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
-        layoutBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const nextLayout = state.settings.layout === 'grid' ? 'list' : 'grid';
-            state.settings = await store.saveSettings({ layout: nextLayout });
-            render();
-          });
+        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
+        const layoutBtn = createIconButton({
+          className: 'ql-icon-btn',
+          glyph: state.settings.layout === 'grid' ? '☰' : '⊞',
+          label: layoutLabel,
+          onClick: () => {
+            runSafe(async () => {
+              const nextLayout = state.settings.layout === 'grid' ? 'list' : 'grid';
+              state.settings = await store.saveSettings({ layout: nextLayout });
+              render();
+            });
+          }
         });
         layoutBtnRef = layoutBtn;
         actions.appendChild(layoutBtn);
 
         if (mode === 'dock') {
-          const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''), '📌');
-          pinBtn.type = 'button';
-          pinBtn.title = state.pinned ? '取消固定面板' : '固定展开面板';
-          pinBtn.addEventListener('click', () => {
-            state.pinned = !state.pinned;
-            render();
+          const pinBtn = createIconButton({
+            className: 'ql-icon-btn' + (state.pinned ? ' is-active' : ''),
+            glyph: '📌',
+            label: state.pinned ? '取消固定面板' : '固定展开面板',
+            pressed: state.pinned,
+            onClick: () => {
+              state.pinned = !state.pinned;
+              render();
+            }
           });
           actions.appendChild(pinBtn);
         }
 
-        const settingsBtn = el('button', 'ql-icon-btn', '⚙');
-        settingsBtn.type = 'button';
-        settingsBtn.title = '设置与备份';
-        settingsBtn.addEventListener('click', () => {
-          state.view = 'settings';
-          render();
+        const settingsBtn = createIconButton({
+          className: 'ql-icon-btn',
+          glyph: '⚙',
+          label: '设置与备份',
+          onClick: () => {
+            state.view = 'settings';
+            render();
+          }
         });
         actions.appendChild(settingsBtn);
 
-        const addBtn = el('button', 'ql-icon-btn is-primary', '+');
-        addBtn.type = 'button';
-        addBtn.title = '新增快捷方式';
-        addBtn.addEventListener('click', () => {
-          state.view = 'form';
-          state.editingId = null;
-          state.confirmDelete = false;
-          render();
+        const addBtn = createIconButton({
+          className: 'ql-icon-btn is-primary',
+          glyph: '+',
+          label: '新增快捷方式',
+          onClick: () => {
+            state.view = 'form';
+            state.editingId = null;
+            state.confirmDelete = false;
+            render();
+          }
         });
         actions.appendChild(addBtn);
       }
@@ -522,10 +651,15 @@
 
       if (hasSearchBarRendered) {
         const searchBar = el('div', 'ql-search-bar');
-        const input = el('input', 'ql-input');
-        input.type = 'search';
-        input.placeholder = '搜索名称或协议，按回车直接打开...';
-        input.value = state.search;
+        const { label: searchLabel, input } = createLabeledInput({
+          idPrefix: 'search',
+          labelText: '搜索快捷方式',
+          srOnlyLabel: true,
+          inputClassName: 'ql-input',
+          type: 'search',
+          placeholder: '搜索名称或协议，按回车直接打开...',
+          value: state.search
+        });
         input.addEventListener('focus', () => {
           state.searchFocused = true;
           notifyLock();
@@ -549,6 +683,7 @@
           }
         });
         searchInputRef = input;
+        searchBar.appendChild(searchLabel);
         searchBar.appendChild(input);
         frag.appendChild(searchBar);
       }
@@ -558,10 +693,6 @@
       itemsHostRef = itemsHost;
       renderItemsContainer(itemsHost);
       body.appendChild(itemsHost);
-
-      toastEl = el('div', 'ql-toast ql-hidden');
-      body.appendChild(toastEl);
-      renderToastOnly();
 
       frag.appendChild(body);
       return frag;
@@ -637,15 +768,18 @@
           info.appendChild(el('div', 'ql-row-url', item.url));
           row.appendChild(info);
 
-          const editBtn = el('button', 'ql-row-edit', '✎');
-          editBtn.type = 'button';
-          editBtn.title = '编辑';
-          editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            state.view = 'form';
-            state.editingId = item.id;
-            state.confirmDelete = false;
-            render();
+          const editBtn = createIconButton({
+            className: 'ql-row-edit',
+            glyph: '✎',
+            label: `编辑 ${item.name}`,
+            title: `编辑 ${item.name}`,
+            onClick: (e) => {
+              e.stopPropagation();
+              state.view = 'form';
+              state.editingId = item.id;
+              state.confirmDelete = false;
+              render();
+            }
           });
           row.appendChild(editBtn);
 
@@ -663,15 +797,18 @@
           card.appendChild(createAvatarNode(item, protocol));
           card.appendChild(el('div', 'ql-card-name', item.name));
 
-          const editBtn = el('button', 'ql-card-edit', '✎');
-          editBtn.type = 'button';
-          editBtn.title = '编辑';
-          editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            state.view = 'form';
-            state.editingId = item.id;
-            state.confirmDelete = false;
-            render();
+          const editBtn = createIconButton({
+            className: 'ql-card-edit',
+            glyph: '✎',
+            label: `编辑 ${item.name}`,
+            title: `编辑 ${item.name}`,
+            onClick: (e) => {
+              e.stopPropagation();
+              state.view = 'form';
+              state.editingId = item.id;
+              state.confirmDelete = false;
+              render();
+            }
           });
           card.appendChild(editBtn);
 
@@ -715,55 +852,90 @@
 
       // 名称
       const nameField = el('div', 'ql-field');
-      nameField.appendChild(el('label', 'ql-label', '名称'));
-      const nameInput = el('input', 'ql-input');
-      nameInput.type = 'text';
-      nameInput.maxLength = 40;
-      nameInput.placeholder = '例如：Obsidian 笔记 / VS Code';
-      nameInput.value = formState.name;
-      nameInput.required = true;
-      nameInput.addEventListener('input', (e) => {
-        formState.name = e.target.value;
+      const { label: nameLabel, input: nameInput } = createLabeledInput({
+        idPrefix: 'name',
+        labelText: '名称',
+        inputClassName: 'ql-input',
+        type: 'text',
+        maxLength: 40,
+        placeholder: '例如：Obsidian 笔记 / VS Code',
+        value: formState.name,
+        required: true
       });
+      nameField.appendChild(nameLabel);
       nameField.appendChild(nameInput);
       form.appendChild(nameField);
 
       // URL / 自定义协议
       const urlField = el('div', 'ql-field');
-      const urlLabel = el('label', 'ql-label');
-      urlLabel.appendChild(el('span', '', '自定义协议或链接'));
       const schemeTag = el('span', 'ql-badge-tag ql-hidden');
-      urlLabel.appendChild(schemeTag);
+      const { label: urlLabel, input: urlInput } = createLabeledInput({
+        idPrefix: 'url',
+        labelText: '自定义协议或链接',
+        extraLabelEl: schemeTag,
+        inputClassName: 'ql-input',
+        type: 'text',
+        placeholder: '例如：obsidian://open?vault=Notes 或 vscode://',
+        value: formState.url,
+        required: true
+      });
       urlField.appendChild(urlLabel);
-
-      const urlInput = el('input', 'ql-input');
-      urlInput.type = 'text';
-      urlInput.placeholder = '例如：obsidian://open?vault=Notes 或 vscode://';
-      urlInput.value = formState.url;
-      urlInput.required = true;
       urlField.appendChild(urlInput);
 
+      const errorId = nextId('form-error');
       const errorText = el('div', 'ql-error-text ql-hidden');
+      errorText.id = errorId;
+      errorText.setAttribute('role', 'alert');
       urlField.appendChild(errorText);
+
+      let activeImgInput = null;
+
+      function clearFormError() {
+        errorText.textContent = '';
+        errorText.classList.add('ql-hidden');
+        [nameInput, urlInput, activeImgInput].forEach((inp) => {
+          if (!inp) return;
+          inp.removeAttribute('aria-describedby');
+          inp.removeAttribute('aria-invalid');
+        });
+      }
+
+      function setFormError(msg, targetInput) {
+        clearFormError();
+        errorText.textContent = msg;
+        errorText.classList.remove('ql-hidden');
+        if (targetInput) {
+          targetInput.setAttribute('aria-describedby', errorId);
+          targetInput.setAttribute('aria-invalid', 'true');
+        }
+      }
+
+      nameInput.addEventListener('input', (e) => {
+        formState.name = e.target.value;
+        if (nameInput.getAttribute('aria-invalid') === 'true' && formState.name.trim()) {
+          clearFormError();
+        }
+      });
 
       function updateUrlBadge() {
         const v = urlInput.value.trim();
         if (!v) {
           schemeTag.classList.add('ql-hidden');
-          errorText.classList.add('ql-hidden');
+          if (urlInput.getAttribute('aria-invalid') === 'true') {
+            clearFormError();
+          }
           return;
         }
         const check = protocol.validateUrl(v);
         if (check.valid) {
           schemeTag.classList.remove('ql-hidden', 'is-error');
           schemeTag.textContent = check.kind === 'custom' ? `自定义协议 ${check.scheme}://` : '网页链接';
-          errorText.classList.add('ql-hidden');
+          clearFormError();
         } else {
           schemeTag.classList.remove('ql-hidden');
           schemeTag.classList.add('is-error');
           schemeTag.textContent = '格式有误';
-          errorText.textContent = check.reason;
-          errorText.classList.remove('ql-hidden');
+          setFormError(check.reason, urlInput);
         }
       }
 
@@ -776,45 +948,59 @@
 
       // 图标类型
       const iconField = el('div', 'ql-field');
-      iconField.appendChild(el('label', 'ql-label', '图标样式'));
-      const seg = el('div', 'ql-seg');
       const iconDetailBox = el('div');
 
       const types = [
-        { key: 'auto', label: '首字徽章' },
-        { key: 'emoji', label: 'Emoji' },
-        { key: 'image', label: '图片图标' }
+        { value: 'auto', label: '首字徽章' },
+        { value: 'emoji', label: 'Emoji' },
+        { value: 'image', label: '图片图标' }
       ];
 
       function renderIconDetail() {
         iconDetailBox.textContent = '';
+        activeImgInput = null;
         if (formState.iconType === 'emoji') {
-          const emojiInput = el('input', 'ql-input');
-          emojiInput.type = 'text';
-          emojiInput.placeholder = '输入任意 Emoji，如 📝';
-          emojiInput.value = iconDraft.emoji;
+          const { label: emojiLabel, input: emojiInput } = createLabeledInput({
+            idPrefix: 'emoji',
+            labelText: '自定义 Emoji 图标',
+            srOnlyLabel: true,
+            inputClassName: 'ql-input',
+            type: 'text',
+            placeholder: '输入任意 Emoji，如 📝',
+            value: iconDraft.emoji
+          });
           emojiInput.addEventListener('input', (e) => {
             iconDraft.emoji = e.target.value;
           });
+          iconDetailBox.appendChild(emojiLabel);
           iconDetailBox.appendChild(emojiInput);
 
           const chips = el('div', 'ql-emoji-chips');
           QUICK_EMOJIS.forEach((em) => {
-            const chip = el('button', 'ql-chip', em);
-            chip.type = 'button';
-            chip.addEventListener('click', () => {
-              iconDraft.emoji = em;
-              emojiInput.value = em;
+            const chip = createIconButton({
+              className: 'ql-chip',
+              glyph: em,
+              label: `选择 Emoji ${em}`,
+              onClick: () => {
+                iconDraft.emoji = em;
+                emojiInput.value = em;
+              }
             });
             chips.appendChild(chip);
           });
           iconDetailBox.appendChild(chips);
         } else if (formState.iconType === 'image') {
           const row = el('div', 'ql-upload-row');
-          const imgInput = el('input', 'ql-input');
-          imgInput.type = 'text';
-          imgInput.placeholder = '粘贴图片 URL 或右侧上传本地图';
-          imgInput.value = iconDraft.image;
+          const { label: imgLabel, input: imgInput } = createLabeledInput({
+            idPrefix: 'img',
+            labelText: '图片图标地址',
+            srOnlyLabel: true,
+            inputClassName: 'ql-input',
+            type: 'text',
+            placeholder: '粘贴图片 URL 或右侧上传本地图',
+            value: iconDraft.image
+          });
+          activeImgInput = imgInput;
           imgInput.addEventListener('input', (e) => {
             iconDraft.image = e.target.value;
           });
@@ -846,6 +1032,7 @@
             triggerFilePicker(fileInput, 'form');
           });
 
+          row.appendChild(imgLabel);
           row.appendChild(imgInput);
           row.appendChild(uploadBtn);
           row.appendChild(fileInput);
@@ -853,20 +1040,19 @@
         }
       }
 
-      types.forEach((t) => {
-        const btn = el('button', 'ql-seg-btn' + (formState.iconType === t.key ? ' is-active' : ''), t.label);
-        btn.type = 'button';
-        btn.addEventListener('click', () => {
-          formState.iconType = t.key;
-          Array.from(seg.children).forEach((c, idx) => {
-            c.classList.toggle('is-active', types[idx].key === t.key);
-          });
+      const iconSeg = createSegmentedGroup({
+        labelText: '图标样式',
+        options: types,
+        currentValue: formState.iconType,
+        onSelect: (nextType) => {
+          formState.iconType = nextType;
+          iconSeg.setValue(nextType);
           renderIconDetail();
-        });
-        seg.appendChild(btn);
+        }
       });
 
-      iconField.appendChild(seg);
+      iconField.appendChild(iconSeg.labelEl);
+      iconField.appendChild(iconSeg.groupEl);
       iconField.appendChild(iconDetailBox);
       renderIconDetail();
       form.appendChild(iconField);
@@ -877,28 +1063,32 @@
       const rightGroup = el('div', 'ql-form-footer-group');
 
       if (existing) {
-        const upBtn = el('button', 'ql-btn is-sm', '↑');
-        upBtn.type = 'button';
-        upBtn.title = '前移一位';
-        upBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const oldIdx = state.items.findIndex((x) => x.id === existing.id);
-            state.items = await store.moveItem(existing.id, -1);
-            const newIdx = state.items.findIndex((x) => x.id === existing.id);
-            showToast(newIdx === oldIdx ? '已在最前位置' : '已前移一位');
-          });
+        const upBtn = createIconButton({
+          className: 'ql-btn is-sm',
+          glyph: '↑',
+          label: '前移一位',
+          onClick: () => {
+            runSafe(async () => {
+              const oldIdx = state.items.findIndex((x) => x.id === existing.id);
+              state.items = await store.moveItem(existing.id, -1);
+              const newIdx = state.items.findIndex((x) => x.id === existing.id);
+              showToast(newIdx === oldIdx ? '已在最前位置' : '已前移一位');
+            });
+          }
         });
 
-        const downBtn = el('button', 'ql-btn is-sm', '↓');
-        downBtn.type = 'button';
-        downBtn.title = '后移一位';
-        downBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const oldIdx = state.items.findIndex((x) => x.id === existing.id);
-            state.items = await store.moveItem(existing.id, 1);
-            const newIdx = state.items.findIndex((x) => x.id === existing.id);
-            showToast(newIdx === oldIdx ? '已在最后位置' : '已后移一位');
-          });
+        const downBtn = createIconButton({
+          className: 'ql-btn is-sm',
+          glyph: '↓',
+          label: '后移一位',
+          onClick: () => {
+            runSafe(async () => {
+              const oldIdx = state.items.findIndex((x) => x.id === existing.id);
+              state.items = await store.moveItem(existing.id, 1);
+              const newIdx = state.items.findIndex((x) => x.id === existing.id);
+              showToast(newIdx === oldIdx ? '已在最后位置' : '已后移一位');
+            });
+          }
         });
 
         const delBtn = el('button', 'ql-btn is-sm is-danger', state.confirmDelete ? '确认删除' : '删除');
@@ -949,13 +1139,13 @@
         const name = formState.name.trim();
         const urlCheck = protocol.validateUrl(formState.url);
         if (!name) {
-          errorText.textContent = '请填写名称';
-          errorText.classList.remove('ql-hidden');
+          setFormError('请填写名称', nameInput);
+          nameInput.focus();
           return;
         }
         if (!urlCheck.valid) {
-          errorText.textContent = urlCheck.reason;
-          errorText.classList.remove('ql-hidden');
+          setFormError(urlCheck.reason, urlInput);
+          urlInput.focus();
           return;
         }
         const activeIconValue =
@@ -966,8 +1156,8 @@
             : '';
 
         if (formState.iconType === 'image' && activeIconValue && !protocol.validateImageUrl(activeIconValue)) {
-          errorText.textContent = '图片地址无效，请填 http(s) 图片链接或上传本地图片';
-          errorText.classList.remove('ql-hidden');
+          setFormError('图片地址无效，请填 http(s) 图片链接或上传本地图片', activeImgInput || urlInput);
+          if (activeImgInput) activeImgInput.focus();
           return;
         }
 
@@ -993,15 +1183,11 @@
           state.confirmDelete = false;
           render();
         } catch (err) {
-          errorText.textContent = err.message || '保存失败';
-          errorText.classList.remove('ql-hidden');
+          setFormError(err.message || '保存失败', urlInput);
         }
       });
 
       body.appendChild(form);
-      toastEl = el('div', 'ql-toast ql-hidden');
-      body.appendChild(toastEl);
-      renderToastOnly();
 
       setTimeout(() => nameInput.focus(), 20);
       return body;
@@ -1013,22 +1199,23 @@
 
       function addSegField(labelText, optionsList, currentValue, onSelect, isTwo) {
         const field = el('div', 'ql-field');
-        field.appendChild(el('label', 'ql-label', labelText));
-        const seg = el('div', 'ql-seg' + (isTwo ? ' is-two' : ''));
-        optionsList.forEach((opt) => {
-          const btn = el('button', 'ql-seg-btn' + (currentValue === opt.value ? ' is-active' : ''), opt.label);
-          btn.type = 'button';
-          btn.addEventListener('click', () => {
-            runSafe(() => onSelect(opt.value));
-          });
-          seg.appendChild(btn);
+        const segGroup = createSegmentedGroup({
+          labelText,
+          options: optionsList,
+          currentValue,
+          isTwo,
+          onSelect: (val) => {
+            runSafe(() => onSelect(val));
+          }
         });
-        field.appendChild(seg);
+        field.appendChild(segGroup.labelEl);
+        field.appendChild(segGroup.groupEl);
         wrap.appendChild(field);
+        return segGroup;
       }
 
       addSegField(
-        '边缘停靠位置（也可直接上下拖动拉手）',
+        '边缘停靠位置（支持拖拽、下方按钮或方向键调节）',
         [
           { value: 'right', label: '靠右边缘' },
           { value: 'left', label: '靠左边缘' }
@@ -1041,6 +1228,74 @@
         },
         true
       );
+
+      // 垂直停靠高度单点预设与微调控件（替代纯拖拽，满足 WCAG 2.2 SC 2.5.7）
+      const posField = el('div', 'ql-field');
+      const posPresets = [
+        { value: 16, label: '靠上' },
+        { value: 42, label: '居中' },
+        { value: 80, label: '靠下' }
+      ];
+      let posUpBtn = null;
+      let posDownBtn = null;
+      let posSeg = null;
+
+      function syncPosControls() {
+        const pct = Number.isFinite(state.settings.topPercent) ? state.settings.topPercent : 42;
+        if (posSeg) {
+          posSeg.labelEl.textContent = `垂直停靠高度（当前 ${pct}%）`;
+          posSeg.setValue(pct);
+        }
+        if (posUpBtn) posUpBtn.disabled = pct <= 8;
+        if (posDownBtn) posDownBtn.disabled = pct >= 88;
+      }
+
+      async function updateTopPercent(nextPercent) {
+        const clamped = Math.max(8, Math.min(88, Math.round(nextPercent)));
+        state.settings = await store.saveSettings({ topPercent: clamped });
+        notifySettings();
+        syncPosControls();
+        showToast(`停靠高度已调整为 ${state.settings.topPercent}%`);
+      }
+
+      posSeg = createSegmentedGroup({
+        labelText: `垂直停靠高度（当前 ${state.settings.topPercent}%）`,
+        options: posPresets,
+        currentValue: state.settings.topPercent,
+        onSelect: (val) => {
+          runSafe(() => updateTopPercent(val));
+        }
+      });
+
+      const posRow = el('div', 'ql-pos-controls');
+      posRow.appendChild(posSeg.groupEl);
+
+      const posSteps = el('div', 'ql-pos-steps');
+      posUpBtn = createIconButton({
+        className: 'ql-btn is-sm',
+        glyph: '↑',
+        label: '向上微调停靠位置',
+        disabled: state.settings.topPercent <= 8,
+        onClick: () => {
+          runSafe(() => updateTopPercent(state.settings.topPercent - 5));
+        }
+      });
+      posDownBtn = createIconButton({
+        className: 'ql-btn is-sm',
+        glyph: '↓',
+        label: '向下微调停靠位置',
+        disabled: state.settings.topPercent >= 88,
+        onClick: () => {
+          runSafe(() => updateTopPercent(state.settings.topPercent + 5));
+        }
+      });
+      posSteps.appendChild(posUpBtn);
+      posSteps.appendChild(posDownBtn);
+      posRow.appendChild(posSteps);
+
+      posField.appendChild(posSeg.labelEl);
+      posField.appendChild(posRow);
+      wrap.appendChild(posField);
 
       addSegField(
         '边缘栏呼出方式',
@@ -1108,7 +1363,7 @@
       // 当前网站隐藏与黑名单管理
       if (currentHostname || (state.settings.hiddenHosts && state.settings.hiddenHosts.length > 0)) {
         const siteField = el('div', 'ql-field');
-        siteField.appendChild(el('label', 'ql-label', '站点边缘栏显示控制（全屏视频会自动隐藏）'));
+        siteField.appendChild(el('div', 'ql-label', '站点边缘栏显示控制（全屏视频会自动隐藏）'));
 
         if (currentHostname) {
           const isHiddenNow = store.isHostHidden(state.settings, currentHostname);
@@ -1139,16 +1394,18 @@
           hiddenList.forEach((h) => {
             const tag = el('span', 'ql-host-tag');
             tag.appendChild(el('span', '', h));
-            const rmBtn = el('button', 'ql-host-remove', '×');
-            rmBtn.type = 'button';
-            rmBtn.title = `取消隐藏 ${h}`;
-            rmBtn.addEventListener('click', () => {
-              runSafe(async () => {
-                state.settings = await store.toggleHiddenHost(h, false);
-                notifySettings();
-                showToast(`已恢复 ${h} 的边缘栏`);
-                render();
-              });
+            const rmBtn = createIconButton({
+              className: 'ql-host-remove',
+              glyph: '×',
+              label: `取消隐藏 ${h}`,
+              onClick: () => {
+                runSafe(async () => {
+                  state.settings = await store.toggleHiddenHost(h, false);
+                  notifySettings();
+                  showToast(`已恢复 ${h} 的边缘栏`);
+                  render();
+                });
+              }
             });
             tag.appendChild(rmBtn);
             chips.appendChild(tag);
@@ -1162,7 +1419,7 @@
 
       // 备份与恢复
       const backupField = el('div', 'ql-field');
-      backupField.appendChild(el('label', 'ql-label', '数据迁移与快速导入（也支持直接拖入 .reg 文件）'));
+      backupField.appendChild(el('div', 'ql-label', '数据迁移与快速导入（也支持直接拖入 .reg 文件）'));
       const btnRow = el('div', 'ql-btn-wrap');
 
       const importRegBtn = el('button', 'ql-btn is-sm is-primary', '导入 .reg');
@@ -1251,9 +1508,6 @@
       wrap.appendChild(tip);
 
       body.appendChild(wrap);
-      toastEl = el('div', 'ql-toast ql-hidden');
-      body.appendChild(toastEl);
-      renderToastOnly();
       return body;
     }
 
@@ -1295,13 +1549,17 @@
         submitBtn.disabled = selectedCount === 0;
       }
 
-      draft.entries.forEach((entry) => {
+      draft.entries.forEach((entry, idx) => {
         const row = el('div', 'ql-reg-item');
 
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.className = 'ql-reg-check';
-        checkbox.checked = entry.selected;
+        const { label: checkLabel, input: checkbox } = createLabeledInput({
+          idPrefix: 'reg-check',
+          labelText: `选择导入 ${entry.name || entry.url || `第 ${idx + 1} 项`}`,
+          srOnlyLabel: true,
+          inputClassName: 'ql-reg-check',
+          type: 'checkbox',
+          checked: entry.selected
+        });
         checkbox.addEventListener('change', (e) => {
           entry.selected = e.target.checked;
           updateSubmitLabel();
@@ -1311,6 +1569,7 @@
 
         const nameRow = el('div', 'ql-reg-name-row');
         const iconPreview = el('span', 'ql-reg-icon-badge');
+        iconPreview.setAttribute('aria-hidden', 'true');
         if (entry.iconType === 'emoji' && entry.iconValue) {
           iconPreview.textContent = entry.iconValue;
         } else {
@@ -1320,21 +1579,32 @@
           iconPreview.style.color = '#fff';
           iconPreview.style.border = 'none';
         }
-        const nameInput = el('input', 'ql-input');
-        nameInput.type = 'text';
-        nameInput.maxLength = 40;
-        nameInput.value = entry.name;
-        nameInput.placeholder = '显示名称';
+        const { label: nameLabel, input: nameInput } = createLabeledInput({
+          idPrefix: 'reg-name',
+          labelText: `第 ${idx + 1} 项显示名称`,
+          srOnlyLabel: true,
+          inputClassName: 'ql-input',
+          type: 'text',
+          maxLength: 40,
+          value: entry.name,
+          placeholder: '显示名称'
+        });
         nameInput.addEventListener('input', (e) => {
           entry.name = e.target.value;
         });
         nameRow.appendChild(iconPreview);
+        nameRow.appendChild(nameLabel);
         nameRow.appendChild(nameInput);
 
-        const urlInput = el('input', 'ql-input ql-reg-url-input');
-        urlInput.type = 'text';
-        urlInput.value = entry.url;
-        urlInput.placeholder = '协议链接（可追加参数）';
+        const { label: urlLabel, input: urlInput } = createLabeledInput({
+          idPrefix: 'reg-url',
+          labelText: `第 ${idx + 1} 项协议链接`,
+          srOnlyLabel: true,
+          inputClassName: 'ql-input ql-reg-url-input',
+          type: 'text',
+          value: entry.url,
+          placeholder: '协议链接（可追加参数）'
+        });
         urlInput.addEventListener('input', (e) => {
           entry.url = e.target.value;
         });
@@ -1348,9 +1618,11 @@
         }
 
         fields.appendChild(nameRow);
+        fields.appendChild(urlLabel);
         fields.appendChild(urlInput);
         fields.appendChild(meta);
 
+        row.appendChild(checkLabel);
         row.appendChild(checkbox);
         row.appendChild(fields);
         listEl.appendChild(row);
@@ -1414,26 +1686,28 @@
       wrap.appendChild(footer);
 
       body.appendChild(wrap);
-      toastEl = el('div', 'ql-toast ql-hidden');
-      body.appendChild(toastEl);
-      renderToastOnly();
       return body;
     }
 
     function render() {
       itemsHostRef = null;
       layoutBtnRef = null;
-      panel.textContent = '';
-      panel.appendChild(renderHeader());
+      Array.from(panel.childNodes).forEach((child) => {
+        if (child !== toastEl && child !== dropOverlay) {
+          panel.removeChild(child);
+        }
+      });
+      panel.insertBefore(renderHeader(), toastEl);
       if (state.view === 'form') {
-        panel.appendChild(renderFormView());
+        panel.insertBefore(renderFormView(), toastEl);
       } else if (state.view === 'settings') {
-        panel.appendChild(renderSettingsView());
+        panel.insertBefore(renderSettingsView(), toastEl);
       } else if (state.view === 'reg-import') {
-        panel.appendChild(renderRegImportView());
+        panel.insertBefore(renderRegImportView(), toastEl);
       } else {
-        panel.appendChild(renderListView());
+        panel.insertBefore(renderListView(), toastEl);
       }
+      renderToastOnly();
       notifyLock();
     }
 
@@ -1444,8 +1718,10 @@
         return;
       }
       if (layoutBtnRef) {
-        layoutBtnRef.textContent = state.settings.layout === 'grid' ? '☰' : '⊞';
-        layoutBtnRef.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
+        updateIconButton(layoutBtnRef, {
+          glyph: state.settings.layout === 'grid' ? '☰' : '⊞',
+          label: state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图'
+        });
       }
       renderItemsContainer(itemsHostRef);
     }

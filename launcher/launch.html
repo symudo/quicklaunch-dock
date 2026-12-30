@@ -10,21 +10,29 @@
       --bg: #f8fafc;
       --card: #ffffff;
       --border: rgba(15, 23, 42, 0.1);
+      --border-strong: #768096;
       --text: #0f172a;
-      --muted: #64748b;
-      --accent: #4f46e5;
+      --muted: #526074;
+      --accent-fill: #4f46e5;
+      --accent-on-fill: #ffffff;
+      --accent-fg: #4f46e5;
       --accent-hover: #4338ca;
-      --danger: #dc2626;
+      --focus-ring: #4f46e5;
+      --danger: #b91c1c;
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --bg: #0f111a;
         --card: #1a1d2b;
         --border: rgba(255, 255, 255, 0.1);
+        --border-strong: #6b7694;
         --text: #f1f5f9;
         --muted: #94a3b8;
-        --accent: #6366f1;
-        --accent-hover: #818cf8;
+        --accent-fill: #4f46e5;
+        --accent-on-fill: #ffffff;
+        --accent-fg: #818cf8;
+        --accent-hover: #4338ca;
+        --focus-ring: #818cf8;
         --danger: #f87171;
       }
     }
@@ -93,31 +101,51 @@
       justify-content: center;
     }
     .btn {
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       background: transparent;
       color: var(--text);
       padding: 8px 16px;
+      min-width: 24px;
+      min-height: 24px;
       border-radius: 9px;
       font-size: 13px;
       font-weight: 500;
       cursor: pointer;
     }
+    .btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
     .btn.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
+      background: var(--accent-fill);
+      border-color: var(--accent-fill);
+      color: var(--accent-on-fill);
     }
     .btn.primary:hover {
       background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    @media (prefers-contrast: more) {
+      .card, .btn {
+        border-width: 2px;
+      }
+    }
+    @media (forced-colors: active) {
+      .card, .btn {
+        border: 1px solid ButtonText;
+      }
+      .btn:focus-visible {
+        outline: 2px solid Highlight;
+      }
     }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="icon">⚡</div>
+  <main class="card">
+    <div class="icon" aria-hidden="true">⚡</div>
     <h1 id="title">正在启动本地应用...</h1>
     <div id="urlBox" class="url-box"></div>
-    <p id="status" class="desc">
+    <p id="status" class="desc" role="status" aria-live="polite" aria-atomic="true">
       如果浏览器弹出确认提示，请勾选“始终允许”后点击打开，以后全站均可免确认直达。
     </p>
     <div class="actions">
@@ -126,7 +154,7 @@
       <button id="pauseBtn" class="btn" type="button" style="display:none">暂停关闭</button>
       <button id="closeBtn" class="btn" type="button">关闭此页</button>
     </div>
-  </div>
+  </main>
   <script src="../shared/protocol.js"></script>
   <script src="../shared/store.js"></script>
   <script src="./launch.js"></script>

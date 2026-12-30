@@ -51,6 +51,8 @@
   if (!check.valid || check.kind !== 'custom') {
     titleEl.textContent = '无法打开该链接';
     urlBoxEl.textContent = rawUrl || '（空链接）';
+    statusEl.setAttribute('role', 'alert');
+    statusEl.setAttribute('aria-live', 'assertive');
     statusEl.textContent = check.valid ? '仅支持自定义协议中转' : check.reason;
     statusEl.classList.add('is-error');
     retryBtn.style.display = 'none';

@@ -24,12 +24,16 @@
   const wrap = document.createElement('div');
   wrap.className = 'ql-dock-wrap';
 
-  const handleHit = document.createElement('div');
+  const handleHit = document.createElement('button');
+  handleHit.type = 'button';
   handleHit.className = 'ql-handle-hit';
-  handleHit.title = 'QuickLaunch Dock（悬停展开，上下拖动可调节位置）';
+  handleHit.setAttribute('aria-label', 'QuickLaunch Dock（点击展开，上下方向键调节停靠高度）');
+  handleHit.setAttribute('aria-expanded', 'false');
+  handleHit.title = 'QuickLaunch Dock（悬停或点击展开，拖拽或按上下方向键调节位置）';
 
-  const handleBar = document.createElement('div');
+  const handleBar = document.createElement('span');
   handleBar.className = 'ql-handle-bar';
+  handleBar.setAttribute('aria-hidden', 'true');
   handleHit.appendChild(handleBar);
 
   const drawer = document.createElement('div');
@@ -111,6 +115,7 @@
       positionDrawer();
     }
     wrap.classList.toggle('is-open', isOpen);
+    handleHit.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
   }
 
   function scheduleOpen() {
@@ -166,6 +171,21 @@
     }
     clearTimers();
     setOpen(!isOpen);
+  });
+
+  // 键盘上下方向键调节拉手停靠高度（仅当拉手聚焦时拦截事件，不影响宿主页面滚动）
+  handleHit.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    e.stopPropagation();
+    const step = e.shiftKey ? 10 : 5;
+    const delta = e.key === 'ArrowUp' ? -step : step;
+    const nextPercent = Math.max(8, Math.min(88, currentTopPercent + delta));
+    if (nextPercent === currentTopPercent) return;
+    currentTopPercent = nextPercent;
+    handleHit.style.top = currentTopPercent + '%';
+    positionDrawer();
+    store.saveSettings({ topPercent: currentTopPercent }).catch(() => {});
   });
 
   // 上下拖拽拉手调节停靠高度
