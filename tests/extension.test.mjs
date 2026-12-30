@@ -21,6 +21,7 @@ function createMockChrome() {
   const createdTabs = [];
   const removedTabs = [];
   const updatedTabs = [];
+  let activeTab = { id: 303, active: true, windowId: 1 };
 
   const mockChrome = {
     runtime: {
@@ -64,7 +65,7 @@ function createMockChrome() {
         if (cb) cb({ id: tabId, ...props });
       },
       query(_queryInfo, cb) {
-        if (cb) cb([{ id: 303, active: true }]);
+        if (cb) cb(activeTab ? [activeTab] : []);
       }
     },
     storage: {
@@ -103,7 +104,16 @@ function createMockChrome() {
     }
   };
 
-  return { mockChrome, storageData, createdTabs, removedTabs, updatedTabs };
+  return {
+    mockChrome,
+    storageData,
+    createdTabs,
+    removedTabs,
+    updatedTabs,
+    setActiveTab(tab) {
+      activeTab = tab;
+    }
+  };
 }
 
 test('Manifest 文件结构与所有引用资源完整性校验', () => {
@@ -305,7 +315,7 @@ test('store CRUD、排序、设置边界截断、JSON 导出导入与实时同�
 });
 
 test('background.js 消息路由：网页直开、自定义协议透传 openerTabId/known、自动关闭切回原页与危险协议拦截', async () => {
-  const { mockChrome, createdTabs, removedTabs, updatedTabs } = createMockChrome();
+  const { mockChrome, createdTabs, removedTabs, updatedTabs, setActiveTab } = createMockChrome();
   const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
   vm.runInNewContext(bgCode, {
     chrome: mockChrome,
@@ -336,12 +346,13 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   assert.equal(createdTabs.length, 2);
   assert.ok(createdTabs[1].url.includes('known=1'));
 
-  // 1.2 中转页发 QLDOCK_CLOSE_LAUNCHER -> 激活原网页 openerTabId 并关闭中转页
+  // 1.2 中转页发 QLDOCK_CLOSE_LAUNCHER（中转页仍为激活标签页）-> 激活原网页 openerTabId 并关闭中转页
+  setActiveTab({ id: 202, active: true, windowId: 1 });
   await new Promise((resolve) => {
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
       resolve,
-      { tab: { id: 202 } }
+      { tab: { id: 202, windowId: 1 } }
     );
   });
   assert.equal(updatedTabs.length, 1);
@@ -350,6 +361,7 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   assert.deepEqual(removedTabs, [202]);
 
   // 1.3 Popup 场景（sender.tab 为空）通过 tabs.query 自动获取当前激活标签页 ID (303) 作为 openerTabId
+  setActiveTab({ id: 303, active: true, windowId: 1 });
   await new Promise((resolve) => {
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_OPEN_LINK', name: 'Obsidian', url: 'obsidian://open?vault=Work' },
@@ -372,6 +384,237 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   await assert.rejects(() => store.openLink({ name: 'XSS', url: 'javascript:alert(1)' }), /不允许/);
   await assert.rejects(() => store.openLink({ name: 'BadHttp', url: 'http://' }), /格式无效|缺少域名/);
   assert.equal(createdTabs.length, 4);
+});
+
+test('background.js closeLauncherTab：仅在中转页处于焦点时激活 openerTabId，后台或跨窗口关闭不抢占焦点', async () => {
+  const { mockChrome, removedTabs, updatedTabs, setActiveTab } = createMockChrome();
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  vm.runInNewContext(bgCode, {
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  });
+
+  // 1. 中转页为当前激活标签页 -> 激活 openerTabId 并关闭中转页
+  setActiveTab({ id: 210, active: true, windowId: 1 });
+  await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
+      resolve,
+      { tab: { id: 210, windowId: 1 } }
+    );
+  });
+  assert.equal(updatedTabs.length, 1);
+  assert.equal(updatedTabs[0].tabId, 100);
+  assert.equal(updatedTabs[0].props.active, true);
+  assert.deepEqual(removedTabs, [210]);
+
+  // 2. 用户已切换到同窗口其他标签页（215 为激活页）-> 仅关闭中转页 211，不调用 tabs.update
+  setActiveTab({ id: 215, active: true, windowId: 1 });
+  await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
+      resolve,
+      { tab: { id: 211, windowId: 1 } }
+    );
+  });
+  assert.equal(updatedTabs.length, 1);
+  assert.deepEqual(removedTabs, [210, 211]);
+
+  // 3. 用户已切换到另一个浏览器窗口（窗口 2 的标签页 401 为焦点页）-> 仅关闭中转页 212，不调用 tabs.update
+  setActiveTab({ id: 401, active: true, windowId: 2 });
+  await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
+      resolve,
+      { tab: { id: 212, windowId: 1 } }
+    );
+  });
+  assert.equal(updatedTabs.length, 1);
+  assert.deepEqual(removedTabs, [210, 211, 212]);
+});
+
+function runLauncherEnv({ search, knownSchemes = {} }) {
+  const { mockChrome, storageData } = createMockChrome();
+  if (Object.keys(knownSchemes).length > 0) {
+    storageData.qldock_known_schemes_v1 = { ...knownSchemes };
+  }
+  globalThis.chrome = mockChrome;
+
+  const sentMessages = [];
+  const origSendMessage = mockChrome.runtime.sendMessage.bind(mockChrome.runtime);
+  mockChrome.runtime.sendMessage = (msg, cb) => {
+    sentMessages.push({ ...msg });
+    origSendMessage(msg, cb);
+  };
+
+  function makeElement(initialDisplay = '') {
+    const listeners = {};
+    return {
+      textContent: '',
+      disabled: false,
+      style: { display: initialDisplay },
+      classList: {
+        classes: new Set(),
+        add(c) {
+          this.classes.add(c);
+        }
+      },
+      addEventListener(type, fn) {
+        if (!listeners[type]) listeners[type] = [];
+        listeners[type].push(fn);
+      },
+      async trigger(type) {
+        for (const fn of listeners[type] || []) {
+          await fn();
+        }
+      }
+    };
+  }
+
+  const elements = {
+    title: makeElement(''),
+    urlBox: makeElement(''),
+    status: makeElement(''),
+    retryBtn: makeElement(''),
+    markKnownBtn: makeElement('none'),
+    pauseBtn: makeElement('none'),
+    closeBtn: makeElement('')
+  };
+
+  const docListeners = {};
+  const document = {
+    hidden: false,
+    getElementById(id) {
+      return elements[id];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push(fn);
+    },
+    dispatchEvent(type) {
+      for (const fn of docListeners[type] || []) {
+        fn();
+      }
+    }
+  };
+
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, runAt: now + delay });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    timers.delete(id);
+  };
+  const advanceTime = async (ms) => {
+    now += ms;
+    while (true) {
+      let nextEntry = null;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.runAt <= now && (!nextEntry || entry.runAt < nextEntry.entry.runAt)) {
+          nextEntry = { id, entry };
+        }
+      }
+      if (!nextEntry) break;
+      timers.delete(nextEntry.id);
+      await nextEntry.entry.fn();
+    }
+  };
+
+  let windowClosed = false;
+  const windowObj = {
+    location: { search, href: '' },
+    chrome: mockChrome,
+    QLDock: { protocol, store },
+    close() {
+      windowClosed = true;
+    }
+  };
+
+  const launchCode = fs.readFileSync(path.join(ROOT, 'launcher/launch.js'), 'utf8');
+  vm.runInNewContext(launchCode, {
+    window: windowObj,
+    document,
+    URLSearchParams,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    Promise
+  });
+
+  return {
+    elements,
+    document,
+    windowObj,
+    storageData,
+    sentMessages,
+    advanceTime,
+    isWindowClosed: () => windowClosed
+  };
+}
+
+test('launcher/launch.js 首次打开协议：切走标签页不误标已授权也不关闭，显式点击按钮才记住或关闭', async () => {
+  // 1. visibilitychange (document.hidden = true) 不写入 qldock_known_schemes_v1 也不关闭标签页
+  const env1 = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('UninstalledApp://open?x=1') + '&name=TestApp&openerTabId=100'
+  });
+
+  assert.equal(env1.elements.markKnownBtn.style.display, '');
+  assert.equal(env1.elements.closeBtn.style.display, '');
+  assert.equal(env1.elements.pauseBtn.style.display, 'none');
+  assert.ok(env1.elements.status.textContent.includes('始终允许'));
+  assert.ok(env1.elements.status.textContent.includes('已勾选，以后自动关'));
+
+  env1.document.hidden = true;
+  env1.document.dispatchEvent('visibilitychange');
+  await env1.advanceTime(5000);
+
+  assert.equal(env1.windowObj.location.href, 'UninstalledApp://open?x=1');
+  assert.equal(env1.storageData.qldock_known_schemes_v1, undefined);
+  assert.equal(env1.sentMessages.length, 0);
+  assert.equal(env1.isWindowClosed(), false);
+
+  // 2. 点击 markKnownBtn 显式确认 -> 保存规范化协议名并发送 QLDOCK_CLOSE_LAUNCHER
+  await env1.elements.markKnownBtn.trigger('click');
+  assert.deepEqual(env1.storageData.qldock_known_schemes_v1, { uninstalledapp: true });
+  assert.deepEqual(env1.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+
+  // 3. 点击 closeBtn -> 仅关闭中转页，不写入 qldock_known_schemes_v1
+  const env2 = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('AnotherApp://launch') + '&name=Another&openerTabId=100'
+  });
+  await env2.elements.closeBtn.trigger('click');
+  assert.equal(env2.storageData.qldock_known_schemes_v1, undefined);
+  assert.deepEqual(env2.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+});
+
+test('launcher/launch.js 已授权协议（known=1）：保留 950ms 自动关闭与暂停关闭按钮', async () => {
+  // 1. 未点击暂停 -> 950ms 后自动关闭
+  const envAuto = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('obsidian://open?vault=Work') + '&name=Obsidian&openerTabId=100&known=1'
+  });
+  assert.equal(envAuto.elements.pauseBtn.style.display, '');
+  assert.equal(envAuto.elements.markKnownBtn.style.display, 'none');
+  await envAuto.advanceTime(949);
+  assert.equal(envAuto.sentMessages.length, 0);
+  await envAuto.advanceTime(1);
+  assert.deepEqual(envAuto.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+
+  // 2. 点击 pauseBtn -> 取消自动关闭
+  const envPaused = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('obsidian://open?vault=Work') + '&name=Obsidian&openerTabId=100&known=1'
+  });
+  await envPaused.elements.pauseBtn.trigger('click');
+  assert.equal(envPaused.elements.pauseBtn.style.display, 'none');
+  await envPaused.advanceTime(2000);
+  assert.equal(envPaused.sentMessages.length, 0);
 });
 
 test('extract-changelog.mjs：从 CHANGELOG.md 精准提取对应版本更新日志', () => {

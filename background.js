@@ -86,6 +86,30 @@ function isSchemeKnown(scheme) {
   });
 }
 
+function isLauncherTabActive(launcherTabId) {
+  if (typeof launcherTabId !== 'number' || launcherTabId < 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    try {
+      if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+        resolve(false);
+        return;
+      }
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve(false);
+          return;
+        }
+        const activeTab = Array.isArray(tabs) && tabs[0];
+        resolve(Boolean(activeTab && activeTab.id === launcherTabId));
+      });
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
 function closeLauncherTab(launcherTabId, openerTabId) {
   return new Promise((resolve) => {
     const finishRemove = () => {
@@ -99,14 +123,24 @@ function closeLauncherTab(launcherTabId, openerTabId) {
       });
     };
 
-    if (typeof openerTabId === 'number' && openerTabId >= 0 && openerTabId !== launcherTabId) {
-      chrome.tabs.update(openerTabId, { active: true }, () => {
-        void chrome.runtime.lastError;
-        finishRemove();
-      });
-    } else {
+    const canActivateOpener =
+      typeof openerTabId === 'number' && openerTabId >= 0 && openerTabId !== launcherTabId;
+
+    if (!canActivateOpener) {
       finishRemove();
+      return;
     }
+
+    isLauncherTabActive(launcherTabId).then((isActive) => {
+      if (isActive) {
+        chrome.tabs.update(openerTabId, { active: true }, () => {
+          void chrome.runtime.lastError;
+          finishRemove();
+        });
+      } else {
+        finishRemove();
+      }
+    });
   });
 }
 
