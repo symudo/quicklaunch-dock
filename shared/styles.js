@@ -914,4 +914,4 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { PANEL_CSS };
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this);
+})(globalThis);

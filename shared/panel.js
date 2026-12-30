@@ -1524,4 +1524,4 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { mountPanel };
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this);
+})(globalThis);
