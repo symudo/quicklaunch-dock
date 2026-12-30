@@ -361,17 +361,29 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   assert.ok(createdTabs[1].url.includes('known=1'));
 
   // 1.2 中转页发 QLDOCK_CLOSE_LAUNCHER（中转页仍为激活标签页）-> 激活原网页 openerTabId 并关闭中转页
+  const validLauncherUrl = 'chrome-extension://mock-ext-id/launcher/launch.html?url=obsidian%3A%2F%2F';
   setActiveTab({ id: 202, active: true, windowId: 1 });
   await new Promise((resolve) => {
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
       resolve,
-      { tab: { id: 202, windowId: 1 } }
+      { tab: { id: 202, windowId: 1 }, url: validLauncherUrl }
     );
   });
   assert.equal(updatedTabs.length, 1);
   assert.equal(updatedTabs[0].tabId, 100);
   assert.equal(updatedTabs[0].props.active, true);
+  assert.deepEqual(removedTabs, [202]);
+
+  // 1.2.1 非中转页（如普通网页）伪造 QLDOCK_CLOSE_LAUNCHER -> 直接拒绝且不关闭标签页
+  const spoofResp = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
+      resolve,
+      { tab: { id: 299, windowId: 1 }, url: 'https://evil.example/page' }
+    );
+  });
+  assert.equal(spoofResp.ok, false);
   assert.deepEqual(removedTabs, [202]);
 
   // 1.3 Popup 场景（sender.tab 为空）通过 tabs.query 自动获取当前激活标签页 ID (303) 作为 openerTabId
@@ -447,13 +459,15 @@ test('background.js closeLauncherTab：仅在中转页处于焦点时激活 open
     Error
   });
 
+  const validLauncherUrl = 'chrome-extension://mock-ext-id/launcher/launch.html?url=vscode%3A%2F%2F';
+
   // 1. 中转页为当前激活标签页 -> 激活 openerTabId 并关闭中转页
   setActiveTab({ id: 210, active: true, windowId: 1 });
   await new Promise((resolve) => {
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
       resolve,
-      { tab: { id: 210, windowId: 1 } }
+      { tab: { id: 210, windowId: 1 }, url: validLauncherUrl }
     );
   });
   assert.equal(updatedTabs.length, 1);
@@ -467,7 +481,7 @@ test('background.js closeLauncherTab：仅在中转页处于焦点时激活 open
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
       resolve,
-      { tab: { id: 211, windowId: 1 } }
+      { tab: { id: 211, windowId: 1 }, url: validLauncherUrl }
     );
   });
   assert.equal(updatedTabs.length, 1);
@@ -479,7 +493,7 @@ test('background.js closeLauncherTab：仅在中转页处于焦点时激活 open
     mockChrome.runtime.sendMessage(
       { type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 },
       resolve,
-      { tab: { id: 212, windowId: 1 } }
+      { tab: { id: 212, windowId: 1 }, url: validLauncherUrl }
     );
   });
   assert.equal(updatedTabs.length, 1);
@@ -667,6 +681,10 @@ test('launcher/launch.js 已授权协议（known=1）：保留 950ms 自动关�
 
 test('extract-changelog.mjs：从 CHANGELOG.md 精准提取对应版本更新日志', () => {
   const md = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
+  const v140 = extractVersionNotes(md, 'v1.4.0');
+  assert.ok(v140.includes('完整键盘导航与无障碍增强'));
+  assert.equal(v140.includes('修复同源中转页首次授权误关问题'), false);
+
   const v131 = extractVersionNotes(md, 'v1.3.1');
   assert.ok(v131.includes('修复同源中转页首次授权误关问题'));
   assert.equal(v131.includes('默认切换为「原页静默直连」模式'), false);
@@ -2093,15 +2111,18 @@ test('panel.js：语义化原生按钮、无嵌套交互控件、ARIA 属性与�
   }
 
   // 加载 background.js 以处理 store.openLink
-  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), {
+  const bgCtx = {
     chrome: mockChrome,
+    QLDock: ctx.QLDock,
     URL,
     URLSearchParams,
     encodeURIComponent,
     Set,
     Promise,
     Error
-  });
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), bgCtx);
 
   // 预置 4 个快捷项用于测试 3 列网格与列表方向键导航
   await ctx.QLDock.store.addItemsBatch([

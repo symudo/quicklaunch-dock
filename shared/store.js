@@ -450,9 +450,17 @@
       return () => {};
     }
     const listener = (changes, areaName) => {
-      if (areaName !== 'local') return;
-      if (changes[STORAGE_KEY_SETTINGS]) {
-        loadSettings().then(callback).catch(() => {});
+      if (areaName !== 'local' || !changes) return;
+      if (Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS)) {
+        const nextSettings = normalizeSettings(
+          changes[STORAGE_KEY_SETTINGS] && changes[STORAGE_KEY_SETTINGS].newValue
+        );
+        try {
+          const result = callback(nextSettings);
+          if (result && typeof result.catch === 'function') {
+            result.catch(() => {});
+          }
+        } catch (_) {}
       }
     };
     global.chrome.storage.onChanged.addListener(listener);

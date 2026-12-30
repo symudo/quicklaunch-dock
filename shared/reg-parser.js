@@ -27,9 +27,14 @@
     'packagedcom'
   ]);
 
-  const UTF16LE_DECODER = new TextDecoder('utf-16le');
-  const UTF16BE_DECODER = new TextDecoder('utf-16be');
-  const UTF8_DECODER = new TextDecoder('utf-8');
+  const decoderCache = Object.create(null);
+
+  function getDecoder(encoding) {
+    if (!decoderCache[encoding]) {
+      decoderCache[encoding] = new TextDecoder(encoding);
+    }
+    return decoderCache[encoding];
+  }
 
   const SCHEME_EMOJI_MAP = {
     vscode: '💻',
@@ -107,15 +112,15 @@
 
     // UTF-16LE BOM (Windows regedit & url-protocol-manager 默认导出格式)
     if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-      return UTF16LE_DECODER.decode(bytes.subarray(2));
+      return getDecoder('utf-16le').decode(bytes.subarray(2));
     }
     // UTF-16BE BOM
     if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-      return UTF16BE_DECODER.decode(bytes.subarray(2));
+      return getDecoder('utf-16be').decode(bytes.subarray(2));
     }
     // UTF-8 BOM
     if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-      return UTF8_DECODER.decode(bytes.subarray(3));
+      return getDecoder('utf-8').decode(bytes.subarray(3));
     }
     // 兜底检测无 BOM 的 UTF-16LE（前若干字节奇数位普遍为 0x00）
     if (bytes.length >= 8) {
@@ -125,10 +130,10 @@
         if (bytes[i] === 0) zeroOdd++;
       }
       if (zeroOdd >= Math.floor(sample / 2) * 0.75) {
-        return UTF16LE_DECODER.decode(bytes);
+        return getDecoder('utf-16le').decode(bytes);
       }
     }
-    return UTF8_DECODER.decode(bytes);
+    return getDecoder('utf-8').decode(bytes);
   }
 
   function unescapeRegString(str) {
@@ -157,7 +162,7 @@
     }
     if (bytes.length < 2) return '';
     const evenLen = bytes.length - (bytes.length % 2);
-    const decoded = UTF16LE_DECODER.decode(bytes.subarray(0, evenLen));
+    const decoded = getDecoder('utf-16le').decode(bytes.subarray(0, evenLen));
     return decoded.replace(/\u0000+$/, '');
   }
 

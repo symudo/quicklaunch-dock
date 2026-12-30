@@ -175,14 +175,14 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
     assert.equal(mounted, true, `[${browser.name}] Shadow DOM 边缘拉手未注入`);
     console.log(`[E2E:${browser.name}] ✓ Shadow DOM 边缘拉手注入成功`);
 
-    // 2. 验证悬停拉手自动展开
+    // 2. 验证悬停拉手自动展开（等待 100ms 防误触 + 200ms 滑出过渡动画结束）
     await pageCdp.eval(`
       (() => {
         const hit = document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-handle-hit');
         hit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
       })()
     `);
-    await sleep(220);
+    await sleep(380);
     const isOpenAfterHover = await pageCdp.eval(`
       document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-open')
     `);

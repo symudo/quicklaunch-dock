@@ -130,13 +130,36 @@ function resolveOpenerTabId(sender) {
   });
 }
 
+function getSenderUrl(sender) {
+  if (!sender) return '';
+  if (typeof sender.url === 'string' && sender.url) return sender.url;
+  if (sender.tab && typeof sender.tab.url === 'string' && sender.tab.url) return sender.tab.url;
+  return '';
+}
+
+function isLauncherSender(sender) {
+  if (!sender || !sender.tab || typeof sender.tab.id !== 'number') return false;
+  const launcherBase = chrome.runtime.getURL('launcher/launch.html');
+  const senderUrl = getSenderUrl(sender);
+  if (!senderUrl) return false;
+  return (
+    senderUrl === launcherBase ||
+    senderUrl.startsWith(launcherBase + '?') ||
+    senderUrl.startsWith(launcherBase + '#')
+  );
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) {
     return false;
   }
 
   if (message.type === 'QLDOCK_CLOSE_LAUNCHER') {
-    const launcherTabId = sender && sender.tab ? sender.tab.id : undefined;
+    if (!isLauncherSender(sender)) {
+      sendResponse({ ok: false, error: '仅允许中转页请求关闭自身' });
+      return false;
+    }
+    const launcherTabId = sender.tab.id;
     const openerTabId = typeof message.openerTabId === 'number' ? message.openerTabId : undefined;
     closeLauncherTab(launcherTabId, openerTabId).then((res) => sendResponse(res));
     return true;

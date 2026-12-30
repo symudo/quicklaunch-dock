@@ -93,6 +93,19 @@ function createZip(sourceDir, outZipPath) {
   fs.writeFileSync(outZipPath, Buffer.concat([...localParts, centralDir, eocd]));
 }
 
+function copyEntry(src, dest) {
+  const stat = fs.statSync(src);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const child of fs.readdirSync(src)) {
+      copyEntry(path.join(src, child), path.join(dest, child));
+    }
+  } else {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+  }
+}
+
 function buildTarget(targetName, manifestFile, zipName) {
   const outDir = path.join(DIST, targetName);
   fs.rmSync(outDir, { recursive: true, force: true });
@@ -107,7 +120,7 @@ function buildTarget(targetName, manifestFile, zipName) {
   );
 
   for (const entry of EXTENSION_ENTRIES) {
-    fs.cpSync(path.join(ROOT, entry), path.join(outDir, entry), { recursive: true });
+    copyEntry(path.join(ROOT, entry), path.join(outDir, entry));
   }
 
   const zipPath = path.join(DIST, zipName);
