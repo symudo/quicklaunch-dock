@@ -172,9 +172,10 @@
       width: 316px;
       max-height: min(520px, 82vh);
       pointer-events: none;
+      visibility: hidden;
       opacity: 0;
       transform: translateX(18px) scale(0.98);
-      transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.2s;
       z-index: 2147483647;
     }
 
@@ -186,8 +187,10 @@
 
     .ql-dock-wrap.is-open .ql-dock-drawer {
       pointer-events: auto;
+      visibility: visible;
       opacity: 1;
       transform: translateX(0) scale(1);
+      transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
     }
 
     /* Main Panel Shell */
@@ -204,6 +207,14 @@
       box-shadow: var(--ql-shadow);
       backdrop-filter: blur(16px);
       -webkit-backdrop-filter: blur(16px);
+      overflow: hidden;
+    }
+
+    .ql-view-slot {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
       overflow: hidden;
     }
 
@@ -377,6 +388,7 @@
     /* Body */
     .ql-body {
       padding: 10px 12px 12px;
+      scroll-padding-bottom: 44px;
       overflow-y: auto;
       flex: 1;
       min-height: 0;
@@ -401,17 +413,10 @@
     .ql-card {
       position: relative;
       display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 10px 6px 8px;
       border-radius: 11px;
       background: var(--ql-surface);
       border: 1px solid transparent;
-      cursor: pointer;
-      transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
-      text-align: center;
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
       min-width: 0;
     }
 
@@ -423,6 +428,31 @@
 
     .ql-card:active {
       transform: translateY(0);
+    }
+
+    .ql-card.is-active,
+    .ql-row.is-active {
+      background: var(--ql-surface-hover);
+      border-color: var(--ql-accent-fg);
+      box-shadow: 0 0 0 2px var(--ql-accent-soft);
+    }
+
+    .ql-card-launch {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 10px 6px 8px;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: center;
+      cursor: pointer;
+      min-width: 0;
     }
 
     .ql-card.is-dragging,
@@ -469,6 +499,7 @@
     }
 
     .ql-card-name {
+      display: block;
       font-size: 12px;
       font-weight: 500;
       color: var(--ql-text);
@@ -502,6 +533,7 @@
     }
 
     .ql-card:hover .ql-card-edit,
+    .ql-card:focus-within .ql-card-edit,
     .ql-card-edit:focus,
     .ql-card-edit:focus-visible {
       opacity: 1;
@@ -521,18 +553,33 @@
     .ql-row {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 7px 9px;
+      gap: 6px;
+      padding: 3px 6px 3px 3px;
       border-radius: 10px;
       background: var(--ql-surface);
       border: 1px solid transparent;
-      cursor: pointer;
-      transition: background 0.14s ease, border-color 0.14s ease;
+      transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
     }
 
     .ql-row:hover {
       background: var(--ql-surface-hover);
       border-color: var(--ql-border);
+    }
+
+    .ql-row-launch {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 6px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
     }
 
     .ql-row .ql-avatar {
@@ -547,11 +594,13 @@
     }
 
     .ql-row-info {
+      display: block;
       flex: 1;
       min-width: 0;
     }
 
     .ql-row-name {
+      display: block;
       font-size: 12.5px;
       font-weight: 500;
       overflow: hidden;
@@ -560,6 +609,7 @@
     }
 
     .ql-row-url {
+      display: block;
       font-size: 11px;
       color: var(--ql-text-muted);
       overflow: hidden;
@@ -1014,6 +1064,12 @@
       border: 0;
     }
 
+    .ql-card-launch:focus-visible,
+    .ql-row-launch:focus-visible {
+      outline: 2px solid var(--ql-focus-ring);
+      outline-offset: 1px;
+    }
+
     .ql-hidden {
       display: none !important;
     }
@@ -1044,6 +1100,8 @@
       .ql-seg-btn:focus-visible,
       .ql-row-edit:focus-visible,
       .ql-card-edit:focus-visible,
+      .ql-card-launch:focus-visible,
+      .ql-row-launch:focus-visible,
       .ql-chip:focus-visible,
       .ql-host-remove:focus-visible,
       .ql-handle-hit:focus-visible,
@@ -1059,4 +1117,4 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { PANEL_CSS };
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this);
+})(globalThis);

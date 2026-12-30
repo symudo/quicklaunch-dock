@@ -29,6 +29,7 @@
   handleHit.className = 'ql-handle-hit';
   handleHit.setAttribute('aria-label', 'QuickLaunch Dock（点击展开，上下方向键调节停靠高度）');
   handleHit.setAttribute('aria-expanded', 'false');
+  handleHit.setAttribute('aria-controls', 'ql-dock-drawer');
   handleHit.title = 'QuickLaunch Dock（悬停或点击展开，拖拽或按上下方向键调节位置）';
 
   const handleBar = document.createElement('span');
@@ -37,7 +38,9 @@
   handleHit.appendChild(handleBar);
 
   const drawer = document.createElement('div');
+  drawer.id = 'ql-dock-drawer';
   drawer.className = 'ql-dock-drawer';
+  drawer.inert = true;
 
   wrap.appendChild(handleHit);
   wrap.appendChild(drawer);
@@ -45,10 +48,12 @@
 
   let isOpen = false;
   let isLocked = false;
+  let isDrawerFocusWithin = false;
   let hoverOpenEnabled = true;
   let currentTopPercent = 42;
+  let isSettingsLoaded = false;
   let isHostHidden = false;
-  let isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  let isFullscreen = Boolean(document.fullscreenElement);
   let openTimer = null;
   let closeTimer = null;
   let isDragging = false;
@@ -57,15 +62,24 @@
   let didDragMove = false;
   const currentHostname = (window.location && window.location.hostname) || '';
 
+  function isHostVisible() {
+    return isSettingsLoaded && !isHostHidden && !isFullscreen && host.style.display !== 'none';
+  }
+
   function updateVisibility() {
-    const shouldHide = isHostHidden || isFullscreen;
+    const shouldHide = !isSettingsLoaded || isHostHidden || isFullscreen;
     if (shouldHide) {
       clearTimers();
       isOpen = false;
+      isDrawerFocusWithin = false;
+      drawer.inert = true;
+      handleHit.setAttribute('aria-expanded', 'false');
       wrap.classList.remove('is-open');
       host.style.display = 'none';
     } else {
       host.style.display = '';
+      drawer.inert = !isOpen;
+      handleHit.setAttribute('aria-expanded', String(isOpen));
     }
   }
 
@@ -81,6 +95,7 @@
   }
 
   function positionDrawer() {
+    if (!isOpen || !isHostVisible()) return;
     const vh = window.innerHeight || 800;
     const anchorY = (currentTopPercent / 100) * vh;
     const estHeight = Math.min(520, Math.round(vh * 0.82), Math.max(drawer.offsetHeight || 0, 260));
@@ -99,6 +114,7 @@
 
   function applySettings(settings) {
     if (!settings) return;
+    isSettingsLoaded = true;
     hoverOpenEnabled = settings.hoverOpen !== false;
     currentTopPercent = Number.isFinite(settings.topPercent) ? settings.topPercent : 42;
     isHostHidden = store.isHostHidden(settings, currentHostname);
@@ -109,35 +125,69 @@
     positionDrawer();
   }
 
-  function setOpen(nextOpen) {
-    isOpen = nextOpen;
+  let pendingFocusDrawer = false;
+
+  function setOpen(nextOpen, options) {
+    const openOpts = options || {};
+    if (nextOpen && !isHostVisible()) return;
+    isOpen = Boolean(nextOpen);
+    drawer.inert = !isOpen;
+    handleHit.setAttribute('aria-expanded', String(isOpen));
     if (isOpen) {
+      pendingFocusDrawer = Boolean(openOpts.focusDrawer);
+      ensurePanelMounted();
       positionDrawer();
+    } else {
+      pendingFocusDrawer = false;
+      isDrawerFocusWithin = false;
     }
     wrap.classList.toggle('is-open', isOpen);
-    handleHit.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen && openOpts.focusDrawer) {
+      const focusTarget = () => {
+        if (!isOpen) return;
+        if (panelApi && typeof panelApi.focusPrimary === 'function') {
+          panelApi.focusPrimary();
+        } else {
+          const firstFocusable = drawer.querySelector('input, button, [tabindex]:not([tabindex="-1"])');
+          if (firstFocusable) firstFocusable.focus();
+        }
+      };
+      void drawer.offsetWidth;
+      focusTarget();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(focusTarget);
+      }
+    } else if (!isOpen && openOpts.restoreFocus && !isHostHidden && !isFullscreen) {
+      handleHit.focus();
+    }
   }
 
   function scheduleOpen() {
-    if (isDragging) return;
+    if (isDragging || !isHostVisible()) return;
     if (closeTimer) {
       clearTimeout(closeTimer);
       closeTimer = null;
     }
     if (isOpen) return;
+    ensurePanelMounted();
+    if (openTimer) {
+      clearTimeout(openTimer);
+      openTimer = null;
+    }
     openTimer = setTimeout(() => {
+      openTimer = null;
       setOpen(true);
     }, 100);
   }
 
   function scheduleClose() {
-    if (isLocked || isDragging) return;
+    if (isLocked || isDragging || isDrawerFocusWithin) return;
     if (openTimer) {
       clearTimeout(openTimer);
       openTimer = null;
     }
     closeTimer = setTimeout(() => {
-      if (!isLocked && !isDragging) {
+      if (!isLocked && !isDragging && !isDrawerFocusWithin) {
         setOpen(false);
       }
     }, 320);
@@ -164,21 +214,37 @@
     scheduleClose();
   });
 
-  handleHit.addEventListener('click', () => {
+  drawer.addEventListener('focusin', () => {
+    isDrawerFocusWithin = true;
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  });
+
+  drawer.addEventListener('focusout', (e) => {
+    if (!e.relatedTarget || !drawer.contains(e.relatedTarget)) {
+      isDrawerFocusWithin = false;
+    }
+  });
+
+  handleHit.addEventListener('click', (e) => {
     if (didDragMove) {
       didDragMove = false;
       return;
     }
     clearTimers();
-    setOpen(!isOpen);
+    const isKeyboard = e.detail === 0;
+    const nextOpen = !isOpen;
+    setOpen(nextOpen, { focusDrawer: nextOpen && isKeyboard });
   });
 
   // 键盘上下方向键调节拉手停靠高度（仅当拉手聚焦时拦截事件，不影响宿主页面滚动）
   handleHit.addEventListener('keydown', (e) => {
     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
     e.preventDefault();
-    e.stopPropagation();
-    const step = e.shiftKey ? 10 : 5;
+    if (typeof e.stopPropagation === 'function') e.stopPropagation();
+    const step = e.shiftKey ? 10 : 4;
     const delta = e.key === 'ArrowUp' ? -step : step;
     const nextPercent = Math.max(8, Math.min(88, currentTopPercent + delta));
     if (nextPercent === currentTopPercent) return;
@@ -227,13 +293,50 @@
   window.addEventListener('blur', finishDrag);
 
   function onFullscreenChange() {
-    isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    isFullscreen = Boolean(document.fullscreenElement);
     updateVisibility();
   }
   document.addEventListener('fullscreenchange', onFullscreenChange);
-  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
   let panelApi = null;
+  let unsubscribeSettings = null;
+
+  function ensurePanelMounted() {
+    if (panelApi) return panelApi;
+    if (unsubscribeSettings) {
+      unsubscribeSettings();
+      unsubscribeSettings = null;
+    }
+    panelApi = mountPanel(drawer, {
+      mode: 'dock',
+      currentHostname,
+      onLockChange(locked) {
+        isLocked = locked;
+        if (locked && closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = null;
+        }
+      },
+      onSettingsChange(settings) {
+        applySettings(settings);
+      },
+      onReady() {
+        if (isOpen) {
+          positionDrawer();
+          if (pendingFocusDrawer && panelApi && typeof panelApi.focusPrimary === 'function') {
+            pendingFocusDrawer = false;
+            panelApi.focusPrimary();
+          }
+        }
+      },
+      onLaunched() {
+        if (!isLocked) {
+          setTimeout(() => setOpen(false), 450);
+        }
+      }
+    });
+    return panelApi;
+  }
 
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || !isOpen) return;
@@ -241,44 +344,46 @@
       e.stopPropagation();
       return;
     }
-    if (!isLocked) {
+    const canDismiss =
+      panelApi && typeof panelApi.canDismissOnEscape === 'function'
+        ? panelApi.canDismissOnEscape()
+        : !isLocked;
+    if (canDismiss) {
       clearTimers();
-      setOpen(false);
+      setOpen(false, { restoreFocus: true });
     }
   });
 
   // 点击网页空白处时若非锁定状态则收起
   document.addEventListener('mousedown', (e) => {
     if (!isOpen || isLocked) return;
-    const path = e.composedPath ? e.composedPath() : [];
+    const path = e.composedPath();
     if (!path.includes(host)) {
       clearTimers();
       setOpen(false);
     }
   });
 
-  window.addEventListener('resize', positionDrawer);
-
-  panelApi = mountPanel(drawer, {
-    mode: 'dock',
-    currentHostname,
-    onLockChange(locked) {
-      isLocked = locked;
-      if (locked && closeTimer) {
-        clearTimeout(closeTimer);
-        closeTimer = null;
-      }
-    },
-    onSettingsChange(settings) {
-      applySettings(settings);
-    },
-    onLaunched() {
-      if (!isLocked) {
-        setTimeout(() => setOpen(false), 450);
-      }
-    }
+  window.addEventListener('resize', () => {
+    if (!isOpen || !isHostVisible()) return;
+    positionDrawer();
   });
 
   updateVisibility();
   (document.documentElement || document.body).appendChild(host);
-})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+  unsubscribeSettings = store.onSettingsChange((settings) => {
+    applySettings(settings);
+  });
+
+  store
+    .loadSettings()
+    .then((settings) => {
+      applySettings(settings);
+    })
+    .catch(() => {
+      if (!isSettingsLoaded) {
+        applySettings(store.DEFAULT_SETTINGS);
+      }
+    });
+})(globalThis);
