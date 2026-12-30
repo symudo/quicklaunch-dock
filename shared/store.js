@@ -4,6 +4,7 @@
   const STORAGE_KEY_ITEMS = 'qldock_items_v1';
   const STORAGE_KEY_SETTINGS = 'qldock_settings_v1';
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
+  const STORE_MUTATE_MSG_TYPE = 'QLDOCK_STORE_MUTATE';
 
   const DEFAULT_SETTINGS = {
     side: 'right',        // 'right' | 'left'
@@ -191,6 +192,50 @@
     return run;
   }
 
+  function canSendRuntimeMessage() {
+    return Boolean(
+      global.chrome &&
+      global.chrome.runtime &&
+      typeof global.chrome.runtime.sendMessage === 'function'
+    );
+  }
+
+  function sendStoreMutation(op, args, localFallback) {
+    if (!canSendRuntimeMessage()) {
+      return localFallback();
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        global.chrome.runtime.sendMessage(
+          {
+            type: STORE_MUTATE_MSG_TYPE,
+            op,
+            args
+          },
+          (resp) => {
+            const err = global.chrome.runtime && global.chrome.runtime.lastError;
+            if (err) {
+              reject(formatRuntimeError(err));
+              return;
+            }
+            if (resp === undefined) {
+              // Standalone unit test mock without background.js listener registered
+              Promise.resolve().then(localFallback).then(resolve, reject);
+              return;
+            }
+            if (resp && resp.ok) {
+              resolve(resp.result);
+            } else {
+              reject(formatRuntimeError(new Error((resp && resp.error) || '操作失败')));
+            }
+          }
+        );
+      } catch (e) {
+        reject(formatRuntimeError(e));
+      }
+    });
+  }
+
   async function writeItemsUnlocked(items) {
     const clean = (Array.isArray(items) ? items : []).map(normalizeItem).filter(Boolean);
     await storageSet({ [STORAGE_KEY_ITEMS]: clean });
@@ -198,117 +243,135 @@
   }
 
   function saveItems(items) {
-    return enqueueWrite(() => writeItemsUnlocked(items));
+    return sendStoreMutation('saveItems', [items], () =>
+      enqueueWrite(() => writeItemsUnlocked(items))
+    );
   }
 
   function saveSettings(partial) {
-    return enqueueWrite(async () => {
-      const current = (await loadAll()).settings;
-      const next = normalizeSettings(Object.assign({}, current, partial));
-      await storageSet({ [STORAGE_KEY_SETTINGS]: next });
-      return next;
-    });
+    return sendStoreMutation('saveSettings', [partial], () =>
+      enqueueWrite(async () => {
+        const current = (await loadAll()).settings;
+        const next = normalizeSettings(Object.assign({}, current, partial));
+        await storageSet({ [STORAGE_KEY_SETTINGS]: next });
+        return next;
+      })
+    );
   }
 
   function addItem(rawItem) {
-    return enqueueWrite(async () => {
-      const item = normalizeItem(Object.assign({}, rawItem, { id: createId() }));
-      if (!item) {
-        throw new Error('名称或链接格式无效');
-      }
-      const { items } = await loadAll();
-      const next = items.concat([item]);
-      await writeItemsUnlocked(next);
-      return { item, items: next };
-    });
+    return sendStoreMutation('addItem', [rawItem], () =>
+      enqueueWrite(async () => {
+        const item = normalizeItem(Object.assign({}, rawItem, { id: createId() }));
+        if (!item) {
+          throw new Error('名称或链接格式无效');
+        }
+        const { items } = await loadAll();
+        const next = items.concat([item]);
+        await writeItemsUnlocked(next);
+        return { item, items: next };
+      })
+    );
   }
 
   function addItemsBatch(rawItems) {
-    return enqueueWrite(async () => {
-      const normalized = (Array.isArray(rawItems) ? rawItems : [])
-        .map((r) => normalizeItem(Object.assign({}, r, { id: createId() })))
-        .filter(Boolean);
-      const { items } = await loadAll();
-      if (normalized.length === 0) {
-        return { added: [], items };
-      }
-      const next = items.concat(normalized);
-      await writeItemsUnlocked(next);
-      return { added: normalized, items: next };
-    });
+    return sendStoreMutation('addItemsBatch', [rawItems], () =>
+      enqueueWrite(async () => {
+        const normalized = (Array.isArray(rawItems) ? rawItems : [])
+          .map((r) => normalizeItem(Object.assign({}, r, { id: createId() })))
+          .filter(Boolean);
+        const { items } = await loadAll();
+        if (normalized.length === 0) {
+          return { added: [], items };
+        }
+        const next = items.concat(normalized);
+        await writeItemsUnlocked(next);
+        return { added: normalized, items: next };
+      })
+    );
   }
 
   function updateItem(id, patch) {
-    return enqueueWrite(async () => {
-      const { items } = await loadAll();
-      const idx = items.findIndex((x) => x.id === id);
-      if (idx === -1) throw new Error('未找到对应的快捷方式');
-      const updated = normalizeItem(Object.assign({}, items[idx], patch, { id }));
-      if (!updated) throw new Error('名称或链接格式无效');
-      const next = items.slice();
-      next[idx] = updated;
-      await writeItemsUnlocked(next);
-      return { item: updated, items: next };
-    });
+    return sendStoreMutation('updateItem', [id, patch], () =>
+      enqueueWrite(async () => {
+        const { items } = await loadAll();
+        const idx = items.findIndex((x) => x.id === id);
+        if (idx === -1) throw new Error('未找到对应的快捷方式');
+        const updated = normalizeItem(Object.assign({}, items[idx], patch, { id }));
+        if (!updated) throw new Error('名称或链接格式无效');
+        const next = items.slice();
+        next[idx] = updated;
+        await writeItemsUnlocked(next);
+        return { item: updated, items: next };
+      })
+    );
   }
 
   function removeItem(id) {
-    return enqueueWrite(async () => {
-      const { items } = await loadAll();
-      const next = items.filter((x) => x.id !== id);
-      await writeItemsUnlocked(next);
-      return next;
-    });
+    return sendStoreMutation('removeItem', [id], () =>
+      enqueueWrite(async () => {
+        const { items } = await loadAll();
+        const next = items.filter((x) => x.id !== id);
+        await writeItemsUnlocked(next);
+        return next;
+      })
+    );
   }
 
   function moveItem(id, direction) {
-    return enqueueWrite(async () => {
-      const { items } = await loadAll();
-      const idx = items.findIndex((x) => x.id === id);
-      if (idx === -1) return items;
-      const targetIdx = idx + (direction < 0 ? -1 : 1);
-      if (targetIdx < 0 || targetIdx >= items.length) return items;
-      const next = items.slice();
-      const [moved] = next.splice(idx, 1);
-      next.splice(targetIdx, 0, moved);
-      await writeItemsUnlocked(next);
-      return next;
-    });
+    return sendStoreMutation('moveItem', [id, direction], () =>
+      enqueueWrite(async () => {
+        const { items } = await loadAll();
+        const idx = items.findIndex((x) => x.id === id);
+        if (idx === -1) return items;
+        const targetIdx = idx + (direction < 0 ? -1 : 1);
+        if (targetIdx < 0 || targetIdx >= items.length) return items;
+        const next = items.slice();
+        const [moved] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, moved);
+        await writeItemsUnlocked(next);
+        return next;
+      })
+    );
   }
 
   function reorderItems(fromId, toId) {
-    return enqueueWrite(async () => {
-      if (!fromId || !toId || fromId === toId) {
-        return (await loadAll()).items;
-      }
-      const { items } = await loadAll();
-      const fromIdx = items.findIndex((x) => x.id === fromId);
-      const toIdx = items.findIndex((x) => x.id === toId);
-      if (fromIdx === -1 || toIdx === -1) return items;
-      const next = items.slice();
-      const [moved] = next.splice(fromIdx, 1);
-      next.splice(toIdx, 0, moved);
-      await writeItemsUnlocked(next);
-      return next;
-    });
+    return sendStoreMutation('reorderItems', [fromId, toId], () =>
+      enqueueWrite(async () => {
+        if (!fromId || !toId || fromId === toId) {
+          return (await loadAll()).items;
+        }
+        const { items } = await loadAll();
+        const fromIdx = items.findIndex((x) => x.id === fromId);
+        const toIdx = items.findIndex((x) => x.id === toId);
+        if (fromIdx === -1 || toIdx === -1) return items;
+        const next = items.slice();
+        const [moved] = next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, moved);
+        await writeItemsUnlocked(next);
+        return next;
+      })
+    );
   }
 
   function toggleHiddenHost(hostname, forceHidden) {
-    return enqueueWrite(async () => {
-      const clean = normalizeHost(hostname);
-      const current = (await loadAll()).settings;
-      if (!clean) return current;
-      const set = new Set(current.hiddenHosts || []);
-      const shouldHide = typeof forceHidden === 'boolean' ? forceHidden : !set.has(clean);
-      if (shouldHide) {
-        set.add(clean);
-      } else {
-        set.delete(clean);
-      }
-      const next = normalizeSettings(Object.assign({}, current, { hiddenHosts: Array.from(set) }));
-      await storageSet({ [STORAGE_KEY_SETTINGS]: next });
-      return next;
-    });
+    return sendStoreMutation('toggleHiddenHost', [hostname, forceHidden], () =>
+      enqueueWrite(async () => {
+        const clean = normalizeHost(hostname);
+        const current = (await loadAll()).settings;
+        if (!clean) return current;
+        const set = new Set(current.hiddenHosts || []);
+        const shouldHide = typeof forceHidden === 'boolean' ? forceHidden : !set.has(clean);
+        if (shouldHide) {
+          set.add(clean);
+        } else {
+          set.delete(clean);
+        }
+        const next = normalizeSettings(Object.assign({}, current, { hiddenHosts: Array.from(set) }));
+        await storageSet({ [STORAGE_KEY_SETTINGS]: next });
+        return next;
+      })
+    );
   }
 
   async function getKnownSchemes() {
@@ -318,35 +381,41 @@
   }
 
   function markSchemeKnown(scheme) {
-    return enqueueWrite(async () => {
-      const key = typeof scheme === 'string' ? scheme.trim().toLowerCase() : '';
-      if (!key) return {};
-      const map = await getKnownSchemes();
-      map[key] = true;
-      await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: map });
-      return map;
-    });
+    return sendStoreMutation('markSchemeKnown', [scheme], () =>
+      enqueueWrite(async () => {
+        const key = typeof scheme === 'string' ? scheme.trim().toLowerCase() : '';
+        if (!key) return {};
+        const map = await getKnownSchemes();
+        map[key] = true;
+        await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: map });
+        return map;
+      })
+    );
   }
 
   function clearKnownSchemes() {
-    return enqueueWrite(async () => {
-      await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: {} });
-      return {};
-    });
+    return sendStoreMutation('clearKnownSchemes', [], () =>
+      enqueueWrite(async () => {
+        await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: {} });
+        return {};
+      })
+    );
   }
 
   function addSampleItems() {
-    return enqueueWrite(async () => {
-      const { items } = await loadAll();
-      const existingUrls = new Set(items.map((x) => x.url.toLowerCase()));
-      const toAdd = SAMPLE_ITEMS
-        .filter((s) => !existingUrls.has(s.url.toLowerCase()))
-        .map((s) => normalizeItem(Object.assign({}, s, { id: createId() })))
-        .filter(Boolean);
-      const next = items.concat(toAdd);
-      await writeItemsUnlocked(next);
-      return next;
-    });
+    return sendStoreMutation('addSampleItems', [], () =>
+      enqueueWrite(async () => {
+        const { items } = await loadAll();
+        const existingUrls = new Set(items.map((x) => x.url.toLowerCase()));
+        const toAdd = SAMPLE_ITEMS
+          .filter((s) => !existingUrls.has(s.url.toLowerCase()))
+          .map((s) => normalizeItem(Object.assign({}, s, { id: createId() })))
+          .filter(Boolean);
+        const next = items.concat(toAdd);
+        await writeItemsUnlocked(next);
+        return next;
+      })
+    );
   }
 
   function buildExportPayload(items, settings) {
@@ -385,29 +454,40 @@
   }
 
   function importFromJson(jsonText) {
-    return enqueueWrite(async () => {
-      const { items, settings } = parseImportPayload(jsonText);
-      const payload = { [STORAGE_KEY_ITEMS]: items };
-      if (settings) {
-        payload[STORAGE_KEY_SETTINGS] = settings;
-      }
-      await storageSet(payload);
-      return loadAll();
-    });
+    return sendStoreMutation('importFromJson', [jsonText], () =>
+      enqueueWrite(async () => {
+        const { items, settings } = parseImportPayload(jsonText);
+        const payload = { [STORAGE_KEY_ITEMS]: items };
+        if (settings) {
+          payload[STORAGE_KEY_SETTINGS] = settings;
+        }
+        await storageSet(payload);
+        return loadAll();
+      })
+    );
   }
 
   function onChange(callback) {
     if (!global.chrome || !global.chrome.storage || !global.chrome.storage.onChanged) {
       return () => {};
     }
+    let reloadSeq = 0;
+    let active = true;
     const listener = (changes, areaName) => {
       if (areaName !== 'local') return;
       if (changes[STORAGE_KEY_ITEMS] || changes[STORAGE_KEY_SETTINGS]) {
-        loadAll().then(callback).catch(() => {});
+        const seq = ++reloadSeq;
+        loadAll()
+          .then((data) => {
+            if (!active || seq !== reloadSeq) return;
+            callback(data);
+          })
+          .catch(() => {});
       }
     };
     global.chrome.storage.onChanged.addListener(listener);
     return () => {
+      active = false;
       global.chrome.storage.onChanged.removeListener(listener);
     };
   }

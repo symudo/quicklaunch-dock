@@ -98,6 +98,7 @@
     let didPopupAutoFocus = false;
     let draggedItemId = null;
     let fileDragDepth = 0;
+    let pendingSettingsRefresh = false;
 
     const panelClass =
       'ql-panel' + (mode === 'popup' ? ' is-popup' : mode === 'tab' ? ' is-tab' : '');
@@ -181,7 +182,10 @@
       notifyLock();
       const file = e.target.files && e.target.files[0];
       regFileInput.value = '';
-      if (!file) return;
+      if (!file) {
+        flushPendingSettingsRefresh();
+        return;
+      }
       await handleRegFileSelected(file);
     });
 
@@ -267,6 +271,7 @@
         notifyLock();
         window.removeEventListener('focus', onWindowFocus);
         inputEl.removeEventListener('cancel', onCancel);
+        flushPendingSettingsRefresh();
       };
       const onCancel = () => release();
       const onWindowFocus = () => {
@@ -1201,7 +1206,10 @@
         notifyLock();
         const file = e.target.files && e.target.files[0];
         importInput.value = '';
-        if (!file) return;
+        if (!file) {
+          flushPendingSettingsRefresh();
+          return;
+        }
         if (typeof file.size === 'number' && file.size > MAX_REG_FILE_BYTES) {
           showToast('备份文件超过 5MB，无法导入');
           return;
@@ -1421,6 +1429,7 @@
     }
 
     function render() {
+      pendingSettingsRefresh = false;
       itemsHostRef = null;
       layoutBtnRef = null;
       panel.textContent = '';
@@ -1435,6 +1444,44 @@
         panel.appendChild(renderListView());
       }
       notifyLock();
+    }
+
+    function refreshSettingsView() {
+      const prevBody = panel.querySelector('.ql-body');
+      const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
+      const rootNode = typeof panel.getRootNode === 'function' ? panel.getRootNode() : document;
+      const activeEl = rootNode && rootNode.activeElement;
+      let focusKey = null;
+      if (activeEl && panel.contains(activeEl) && activeEl.tagName === 'BUTTON') {
+        focusKey = activeEl.textContent || activeEl.title || null;
+      }
+
+      render();
+
+      const nextBody = panel.querySelector('.ql-body');
+      if (nextBody && prevScrollTop > 0) {
+        nextBody.scrollTop = prevScrollTop;
+      }
+      if (focusKey) {
+        const buttons = panel.querySelectorAll('button');
+        for (const btn of buttons) {
+          if ((btn.textContent || btn.title || null) === focusKey) {
+            try {
+              btn.focus({ preventScroll: true });
+            } catch (_) {
+              btn.focus();
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    function flushPendingSettingsRefresh() {
+      if (pendingSettingsRefresh && state.view === 'settings' && !state.filePicking) {
+        pendingSettingsRefresh = false;
+        refreshSettingsView();
+      }
     }
 
     function refreshListInPlace() {
@@ -1497,6 +1544,12 @@
       notifySettings();
       if (state.view === 'list') {
         refreshListInPlace();
+      } else if (state.view === 'settings') {
+        if (state.filePicking) {
+          pendingSettingsRefresh = true;
+        } else {
+          refreshSettingsView();
+        }
       }
     });
 

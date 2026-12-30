@@ -512,3 +512,562 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
 });
+
+function createAsyncCrossContextHarness(delayMs = 12) {
+  const storageData = {};
+  const changeListeners = [];
+  const messageListeners = [];
+  let storageError = null;
+
+  const sharedStorage = {
+    local: {
+      get(keys, cb) {
+        setTimeout(() => {
+          const out = {};
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) {
+            if (Object.prototype.hasOwnProperty.call(storageData, k)) {
+              out[k] = structuredClone(storageData[k]);
+            }
+          }
+          cb(out);
+        }, delayMs);
+      },
+      set(payload, cb) {
+        setTimeout(() => {
+          if (storageError) {
+            bgChrome.runtime.lastError = { message: storageError };
+            if (cb) cb();
+            bgChrome.runtime.lastError = null;
+            return;
+          }
+          const changes = {};
+          for (const [k, v] of Object.entries(payload)) {
+            changes[k] = { oldValue: storageData[k], newValue: structuredClone(v) };
+            storageData[k] = structuredClone(v);
+          }
+          if (cb) cb();
+          for (const fn of changeListeners) {
+            fn(changes, 'local');
+          }
+        }, delayMs);
+      }
+    },
+    onChanged: {
+      addListener(fn) {
+        changeListeners.push(fn);
+      },
+      removeListener(fn) {
+        const idx = changeListeners.indexOf(fn);
+        if (idx >= 0) changeListeners.splice(idx, 1);
+      }
+    }
+  };
+
+  const bgChrome = {
+    runtime: {
+      lastError: null,
+      getURL(rel) {
+        return 'chrome-extension://mock-ext-id/' + rel.replace(/^\/+/, '');
+      },
+      onMessage: {
+        addListener(fn) {
+          messageListeners.push(fn);
+        }
+      }
+    },
+    tabs: {
+      create(opts, cb) {
+        if (cb) cb({ id: 201, url: opts.url, active: opts.active });
+      },
+      remove(_id, cb) {
+        if (cb) cb();
+      },
+      update(id, props, cb) {
+        if (cb) cb({ id, ...props });
+      },
+      query(_q, cb) {
+        if (cb) cb([{ id: 303, active: true }]);
+      }
+    },
+    storage: sharedStorage
+  };
+
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  vm.runInNewContext(bgCode, {
+    chrome: bgChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  });
+
+  const protocolCode = fs.readFileSync(path.join(ROOT, 'shared/protocol.js'), 'utf8');
+  const storeCode = fs.readFileSync(path.join(ROOT, 'shared/store.js'), 'utf8');
+
+  function createIsolatedStoreContext(tabId, { withSendMessage = true } = {}) {
+    const ctxChrome = {
+      runtime: {
+        lastError: null,
+        getURL(rel) {
+          return 'chrome-extension://mock-ext-id/' + rel.replace(/^\/+/, '');
+        }
+      },
+      storage: sharedStorage
+    };
+    if (withSendMessage) {
+      ctxChrome.runtime.sendMessage = (msg, cb) => {
+        let responded = false;
+        let asyncPending = false;
+        const sendResponse = (resp) => {
+          responded = true;
+          if (cb) cb(resp);
+        };
+        const sender = { tab: { id: tabId } };
+        for (const fn of messageListeners) {
+          if (fn(msg, sender, sendResponse) === true) {
+            asyncPending = true;
+          }
+        }
+        if (!responded && !asyncPending && cb) cb(undefined);
+      };
+    }
+
+    const sandbox = {
+      chrome: ctxChrome,
+      URL,
+      URLSearchParams,
+      Set,
+      Promise,
+      Error,
+      setTimeout,
+      clearTimeout
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(protocolCode, sandbox, { filename: 'shared/protocol.js' });
+    vm.runInNewContext(storeCode, sandbox, { filename: 'shared/store.js' });
+    return sandbox.QLDock.store;
+  }
+
+  return {
+    storageData,
+    createIsolatedStoreContext,
+    setStorageError(msg) {
+      storageError = msg;
+    }
+  };
+}
+
+test('跨上下文并发写入经 background.js 队列串行化（无丢失更新）', async () => {
+  const harness = createAsyncCrossContextHarness(10);
+  const storeA = harness.createIsolatedStoreContext(101);
+  const storeB = harness.createIsolatedStoreContext(102);
+
+  // 1. proveBug1StoreRace 场景：并发 markSchemeKnown 与并发 saveSettings 均不丢失更新
+  await Promise.all([
+    storeA.markSchemeKnown('vscode'),
+    storeB.markSchemeKnown('obsidian')
+  ]);
+  const schemes = await storeA.getKnownSchemes();
+  assert.equal(schemes.vscode, true);
+  assert.equal(schemes.obsidian, true);
+
+  await Promise.all([
+    storeA.saveSettings({ topPercent: 75 }),
+    storeB.saveSettings({ theme: 'dark' })
+  ]);
+  const settingsAfterRace = (await storeA.loadAll()).settings;
+  assert.equal(settingsAfterRace.topPercent, 75);
+  assert.equal(settingsAfterRace.theme, 'dark');
+
+  // 2. 并发 addItem + toggleHiddenHost 不互相覆盖
+  const [added1, added2] = await Promise.all([
+    storeA.addItem({ name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }),
+    storeB.addItem({ name: 'Obsidian', url: 'obsidian://', iconType: 'emoji', iconValue: '📝' }),
+    storeA.toggleHiddenHost('alpha.example.com', true),
+    storeB.toggleHiddenHost('beta.example.com', true)
+  ]);
+  const stateAfterAdds = await storeA.loadAll();
+  assert.equal(stateAfterAdds.items.length, 2);
+  assert.deepEqual(
+    Array.from(stateAfterAdds.items, (x) => x.name),
+    ['VS Code', 'Obsidian']
+  );
+  assert.deepEqual(Array.from(stateAfterAdds.settings.hiddenHosts).sort(), ['alpha.example.com', 'beta.example.com']);
+
+  // 3. 并发 updateItem、reorderItems 与 removeItem 确定性串行执行
+  const added3 = await storeA.addItem({ name: 'Steam', url: 'steam://open/main', iconType: 'auto' });
+  await Promise.all([
+    storeA.updateItem(added1.item.id, { name: 'VS Code Insiders' }),
+    storeB.reorderItems(added3.item.id, added1.item.id),
+    storeA.removeItem(added2.item.id)
+  ]);
+  const stateAfterMixed = await storeB.loadAll();
+  assert.deepEqual(
+    Array.from(stateAfterMixed.items, (x) => x.name),
+    ['Steam', 'VS Code Insiders']
+  );
+
+  // 4. 错误透传（无效参数、不存在 ID、坏 JSON、存储配额超限）且不阻塞后续队列
+  await assert.rejects(() => storeA.addItem({ name: '', url: 'vscode://' }), /名称或链接格式无效/);
+  await assert.rejects(() => storeB.updateItem('missing_id', { name: 'X' }), /未找到对应的快捷方式/);
+  await assert.rejects(() => storeA.importFromJson('{bad'), /JSON/);
+
+  harness.setStorageError('QUOTA_BYTES quota exceeded');
+  await assert.rejects(() => storeA.saveSettings({ side: 'left' }), /本地存储空间已满/);
+  harness.setStorageError(null);
+
+  // 队列在错误后继续正常工作
+  const recovered = await storeB.saveSettings({ side: 'left' });
+  assert.equal(recovered.side, 'left');
+
+  // 5. 无 chrome.runtime.sendMessage 时走本地回退
+  const localOnlyStore = harness.createIsolatedStoreContext(103, { withSendMessage: false });
+  const localRes = await localOnlyStore.saveSettings({ layout: 'list' });
+  assert.equal(localRes.layout, 'list');
+  assert.equal((await storeA.loadAll()).settings.layout, 'list');
+});
+
+test('store.onChange 单调序号守卫：乱序 loadAll 返回时丢弃旧快照，且 unsubscribe 后不再回调', async () => {
+  const changeListeners = [];
+  const pendingGets = [];
+
+  globalThis.chrome = {
+    runtime: { lastError: null },
+    storage: {
+      local: {
+        get(_keys, cb) {
+          pendingGets.push(cb);
+        },
+        set(_payload, cb) {
+          if (cb) cb();
+        }
+      },
+      onChanged: {
+        addListener(fn) {
+          changeListeners.push(fn);
+        },
+        removeListener(fn) {
+          const idx = changeListeners.indexOf(fn);
+          if (idx >= 0) changeListeners.splice(idx, 1);
+        }
+      }
+    }
+  };
+
+  const received = [];
+  const unsub = store.onChange((data) => {
+    received.push(data.settings.theme);
+  });
+
+  // 连续触发两次存储变更事件
+  for (const fn of changeListeners) {
+    fn({ [store.STORAGE_KEY_SETTINGS]: { newValue: { theme: 'light' } } }, 'local');
+  }
+  for (const fn of changeListeners) {
+    fn({ [store.STORAGE_KEY_SETTINGS]: { newValue: { theme: 'dark' } } }, 'local');
+  }
+  assert.equal(pendingGets.length, 2);
+
+  // 让第 2 次（更新）先返回，第 1 次（陈旧）后返回
+  pendingGets[1]({ [store.STORAGE_KEY_SETTINGS]: { theme: 'dark' } });
+  await new Promise((r) => setTimeout(r, 0));
+  pendingGets[0]({ [store.STORAGE_KEY_SETTINGS]: { theme: 'light' } });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(received, ['dark']);
+
+  // 触发第 3 次变更后立即取消订阅，随后第 3 次返回应被忽略
+  for (const fn of changeListeners) {
+    fn({ [store.STORAGE_KEY_SETTINGS]: { newValue: { theme: 'auto' } } }, 'local');
+  }
+  assert.equal(pendingGets.length, 3);
+  unsub();
+  pendingGets[2]({ [store.STORAGE_KEY_SETTINGS]: { theme: 'auto' } });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(received, ['dark']);
+});
+
+function createMinimalDom() {
+  class FakeClassList {
+    constructor(el) {
+      this.el = el;
+      this.set = new Set();
+    }
+    _syncFromString(str) {
+      this.set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+    add(...cls) {
+      cls.forEach((c) => this.set.add(c));
+    }
+    remove(...cls) {
+      cls.forEach((c) => this.set.delete(c));
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this.set.has(c)) this.set.delete(c);
+        else this.set.add(c);
+      } else if (force) {
+        this.set.add(c);
+      } else {
+        this.set.delete(c);
+      }
+    }
+    contains(c) {
+      return this.set.has(c);
+    }
+    toString() {
+      return Array.from(this.set).join(' ');
+    }
+  }
+
+  class FakeElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'DIV').toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = {};
+      this.style = {};
+      this.listeners = {};
+      this.classList = new FakeClassList(this);
+      this._textContent = '';
+      this.value = '';
+      this.title = '';
+      this.type = '';
+      this.scrollTop = 0;
+      this.clickCount = 0;
+    }
+    get className() {
+      return this.classList.toString();
+    }
+    set className(val) {
+      this.classList._syncFromString(val);
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(val) {
+      this.children.forEach((c) => {
+        c.parentNode = null;
+      });
+      this.children = [];
+      this._textContent = val === null || val === undefined ? '' : String(val);
+    }
+    appendChild(child) {
+      if (child && child.isFragment) {
+        const moved = child.children.slice();
+        child.children = [];
+        for (const c of moved) {
+          c.parentNode = this;
+          this.children.push(c);
+        }
+        return child;
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    }
+    addEventListener(type, fn, opts) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push({ fn, once: Boolean(opts && opts.once) });
+    }
+    removeEventListener(type, fn) {
+      if (!this.listeners[type]) return;
+      this.listeners[type] = this.listeners[type].filter((item) => item.fn !== fn);
+    }
+    dispatchEvent(evt) {
+      const list = (this.listeners[evt.type] || []).slice();
+      for (const item of list) {
+        if (item.once) this.removeEventListener(evt.type, item.fn);
+        item.fn(evt);
+      }
+    }
+    click() {
+      this.clickCount += 1;
+      this.dispatchEvent({ type: 'click', target: this, preventDefault() {}, stopPropagation() {} });
+    }
+    focus() {
+      doc.activeElement = this;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    getRootNode() {
+      return doc;
+    }
+    matches(selector) {
+      const s = selector.trim();
+      if (s.startsWith('.')) {
+        return s.slice(1).split('.').every((cls) => this.classList.contains(cls));
+      }
+      if (s.includes('[')) {
+        const [tagPart, attrPart] = s.split('[');
+        if (tagPart && this.tagName !== tagPart.toUpperCase()) return false;
+        const m = /^([^=]+)="([^"]*)"\]$/.exec(attrPart);
+        if (m) return this.getAttribute(m[1]) === m[2];
+      }
+      return this.tagName === s.toUpperCase();
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (ch.matches(selector)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  const doc = {
+    activeElement: null,
+    createElement(tag) {
+      return new FakeElement(tag);
+    },
+    createDocumentFragment() {
+      const frag = new FakeElement('#fragment');
+      frag.isFragment = true;
+      return frag;
+    }
+  };
+  const win = {
+    listeners: {},
+    addEventListener(type, fn, opts) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push({ fn, once: Boolean(opts && opts.once) });
+    },
+    removeEventListener(type, fn) {
+      if (!this.listeners[type]) return;
+      this.listeners[type] = this.listeners[type].filter((item) => item.fn !== fn);
+    },
+    dispatchEvent(evt) {
+      const list = (this.listeners[evt.type] || []).slice();
+      for (const item of list) {
+        if (item.once) this.removeEventListener(evt.type, item.fn);
+        item.fn(evt);
+      }
+    }
+  };
+
+  return { doc, win, container: new FakeElement('div') };
+}
+
+test('panel.js 设置视图响应外部存储更新，且不打断文件选择器或表单编辑', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win, container } = createMinimalDom();
+
+  const protocolCode = fs.readFileSync(path.join(ROOT, 'shared/protocol.js'), 'utf8');
+  const storeCode = fs.readFileSync(path.join(ROOT, 'shared/store.js'), 'utf8');
+  const panelCode = fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8');
+
+  const sandbox = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    Set,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(protocolCode, sandbox, { filename: 'shared/protocol.js' });
+  vm.runInNewContext(storeCode, sandbox, { filename: 'shared/store.js' });
+  vm.runInNewContext(panelCode, sandbox, { filename: 'shared/panel.js' });
+
+  const panelStore = sandbox.QLDock.store;
+  const panelApi = sandbox.QLDock.mountPanel(container, {
+    mode: 'dock',
+    initialView: 'settings',
+    currentHostname: 'docs.example.com'
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1. 外部上下文修改 theme、launchMode、side 与 hiddenHosts -> 打开的设置页自动刷新
+  await panelStore.saveSettings({ theme: 'dark', launchMode: 'relay', side: 'left' });
+  await panelStore.toggleHiddenHost('news.example.com', true);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const activeSegLabels = container
+    .querySelectorAll('.ql-seg-btn.is-active')
+    .map((b) => b.textContent);
+  assert.ok(activeSegLabels.includes('深色'), '设置页应更新为深色主题');
+  assert.ok(activeSegLabels.includes('靠左边缘'), '设置页应更新为靠左边缘');
+  assert.ok(activeSegLabels.includes('同源中转（自动返回）'), '设置页应更新为同源中转');
+  const hostChips = container.querySelectorAll('.ql-host-tag').map((el) => el.textContent);
+  assert.ok(hostChips.some((t) => t.includes('news.example.com')), '设置页应显示外部新增的隐藏域名');
+
+  // 2. 文件选择进行中（state.filePicking = true）时不重渲染销毁 input，结束后自动补刷
+  const jsonImportInput = container.querySelectorAll('input').find((el) => el.type === 'file' && el.accept === '.json,application/json');
+  const importJsonBtn = container.querySelectorAll('button').find((b) => b.textContent === '导入 JSON');
+  assert.ok(jsonImportInput && importJsonBtn);
+
+  importJsonBtn.click(); // 触发 triggerFilePicker -> state.filePicking = true
+  await panelStore.saveSettings({ theme: 'light' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 文件选择器仍打开，不应销毁原来的 importInput 节点
+  const currentJsonInput = container.querySelectorAll('input').find((el) => el.type === 'file' && el.accept === '.json,application/json');
+  assert.equal(currentJsonInput, jsonImportInput, '文件选择器打开期间不应重渲染销毁文件输入控件');
+
+  // 用户取消文件选择 -> 自动刷新之前暂存的外部设置变更
+  jsonImportInput.dispatchEvent({ type: 'cancel', target: jsonImportInput });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const labelsAfterCancel = container
+    .querySelectorAll('.ql-seg-btn.is-active')
+    .map((b) => b.textContent);
+  assert.ok(labelsAfterCancel.includes('浅色'), '取消文件选择后应自动应用外部浅色主题更新');
+
+  // 3. 切到表单编辑视图后，外部存储变更不得清空正在输入的表单内容
+  panelApi.handleEscape(); // 回到 list
+  await new Promise((r) => setTimeout(r, 10));
+  const addBtn = container.querySelector('.ql-icon-btn.is-primary');
+  assert.ok(addBtn);
+  addBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const nameInput = container.querySelectorAll('input').find((el) => el.type === 'text');
+  assert.ok(nameInput);
+  nameInput.value = 'Draft Shortcut';
+  nameInput.dispatchEvent({ type: 'input', target: nameInput });
+
+  await panelStore.saveSettings({ theme: 'dark' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const nameInputAfterUpdate = container.querySelectorAll('input').find((el) => el.type === 'text');
+  assert.equal(nameInputAfterUpdate, nameInput, '表单编辑期间外部更新不应重渲染表单');
+  assert.equal(nameInputAfterUpdate.value, 'Draft Shortcut');
+
+  panelApi.destroy();
+});
