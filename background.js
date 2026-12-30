@@ -1,6 +1,19 @@
 'use strict';
 
 const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
+const HOST_PERMISSION_ORIGINS = ['http://*/*', 'https://*/*'];
+const ONBOARDING_PAGE_PATH = 'onboarding/onboarding.html';
+const PERMISSION_BADGE_TEXT = '!';
+const PERMISSION_BADGE_BG = '#f59e0b';
+const PERMISSION_BADGE_TEXT_COLOR = '#ffffff';
+const DOCK_CONTENT_SCRIPTS = [
+  'shared/protocol.js',
+  'shared/reg-parser.js',
+  'shared/store.js',
+  'shared/styles.js',
+  'shared/panel.js',
+  'content/dock.js'
+];
 
 const BLOCKED_SCHEMES = new Set([
   'javascript',
@@ -178,3 +191,198 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return true;
 });
+
+function getPermissionsApi() {
+  if (typeof browser !== 'undefined' && browser && browser.permissions) {
+    return { api: browser.permissions, isPromiseApi: true };
+  }
+  if (typeof chrome !== 'undefined' && chrome && chrome.permissions) {
+    return { api: chrome.permissions, isPromiseApi: false };
+  }
+  return null;
+}
+
+function hasHostPermissions() {
+  const perms = getPermissionsApi();
+  if (!perms || typeof perms.api.contains !== 'function') {
+    return Promise.resolve(true);
+  }
+  const query = { origins: HOST_PERMISSION_ORIGINS };
+  if (perms.isPromiseApi) {
+    try {
+      return Promise.resolve(perms.api.contains(query))
+        .then((granted) => Boolean(granted))
+        .catch(() => true);
+    } catch (_) {
+      return Promise.resolve(true);
+    }
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(Boolean(value));
+    };
+    try {
+      const maybePromise = perms.api.contains(query, (granted) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          finish(true);
+        } else {
+          finish(granted);
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(finish, () => finish(true));
+      }
+    } catch (_) {
+      finish(true);
+    }
+  });
+}
+
+function callActionMethod(actionApi, methodName, payload) {
+  if (!actionApi || typeof actionApi[methodName] !== 'function') return;
+  try {
+    const res = actionApi[methodName](payload);
+    if (res && typeof res.catch === 'function') {
+      res.catch(() => {});
+    }
+  } catch (_) {
+    // 忽略部分浏览器或测试环境中不支持的徽标方法
+  }
+}
+
+function setPermissionBadge(missing) {
+  const actionApi =
+    (typeof chrome !== 'undefined' && chrome && chrome.action) ||
+    (typeof browser !== 'undefined' && browser && browser.action);
+  if (!actionApi || typeof actionApi.setBadgeText !== 'function') return;
+
+  callActionMethod(actionApi, 'setBadgeText', {
+    text: missing ? PERMISSION_BADGE_TEXT : ''
+  });
+  if (missing) {
+    callActionMethod(actionApi, 'setBadgeBackgroundColor', {
+      color: PERMISSION_BADGE_BG
+    });
+    callActionMethod(actionApi, 'setBadgeTextColor', {
+      color: PERMISSION_BADGE_TEXT_COLOR
+    });
+  }
+}
+
+function syncHostPermissionBadge() {
+  return hasHostPermissions().then((granted) => {
+    setPermissionBadge(!granted);
+    return granted;
+  });
+}
+
+function openOnboardingTab() {
+  if (!chrome.runtime || typeof chrome.runtime.getURL !== 'function') {
+    return Promise.resolve();
+  }
+  const onboardingUrl = chrome.runtime.getURL(ONBOARDING_PAGE_PATH);
+  return createTab(onboardingUrl).catch(() => {});
+}
+
+function injectDockIntoTab(tabId) {
+  const scriptingApi =
+    (typeof browser !== 'undefined' && browser && browser.scripting) ||
+    (typeof chrome !== 'undefined' && chrome && chrome.scripting);
+  if (!scriptingApi || typeof scriptingApi.executeScript !== 'function') {
+    return Promise.resolve();
+  }
+  const injection = {
+    target: { tabId },
+    files: DOCK_CONTENT_SCRIPTS
+  };
+  if (typeof browser !== 'undefined' && browser && browser.scripting === scriptingApi) {
+    try {
+      return Promise.resolve(scriptingApi.executeScript(injection)).catch(() => {});
+    } catch (_) {
+      return Promise.resolve();
+    }
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    try {
+      const maybePromise = scriptingApi.executeScript(injection, () => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        finish();
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(finish, finish);
+      }
+    } catch (_) {
+      finish();
+    }
+  });
+}
+
+function injectDockIntoOpenTabs() {
+  if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.query({ url: HOST_PERMISSION_ORIGINS }, (tabs) => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        const list = Array.isArray(tabs) ? tabs : [];
+        const tasks = [];
+        for (const tab of list) {
+          if (!tab || typeof tab.id !== 'number' || tab.id < 0) continue;
+          if (typeof tab.url === 'string' && !/^https?:\/\//i.test(tab.url)) continue;
+          tasks.push(injectDockIntoTab(tab.id));
+        }
+        Promise.all(tasks).then(() => resolve());
+      });
+    } catch (_) {
+      resolve();
+    }
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onInstalled && typeof chrome.runtime.onInstalled.addListener === 'function') {
+  chrome.runtime.onInstalled.addListener((details) => {
+    syncHostPermissionBadge().then((granted) => {
+      if (!granted && details && details.reason === 'install') {
+        openOnboardingTab();
+      }
+    });
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onStartup && typeof chrome.runtime.onStartup.addListener === 'function') {
+  chrome.runtime.onStartup.addListener(() => {
+    syncHostPermissionBadge();
+  });
+}
+
+const permissionsInfo = getPermissionsApi();
+if (permissionsInfo && permissionsInfo.api) {
+  if (permissionsInfo.api.onAdded && typeof permissionsInfo.api.onAdded.addListener === 'function') {
+    permissionsInfo.api.onAdded.addListener(() => {
+      hasHostPermissions().then((granted) => {
+        setPermissionBadge(!granted);
+        if (granted) {
+          injectDockIntoOpenTabs();
+        }
+      });
+    });
+  }
+  if (permissionsInfo.api.onRemoved && typeof permissionsInfo.api.onRemoved.addListener === 'function') {
+    permissionsInfo.api.onRemoved.addListener(() => {
+      syncHostPermissionBadge();
+    });
+  }
+}
+
+syncHostPermissionBadge();
+

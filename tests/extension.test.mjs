@@ -14,13 +14,22 @@ const protocol = require(path.join(ROOT, 'shared/protocol.js'));
 const regParser = require(path.join(ROOT, 'shared/reg-parser.js'));
 const store = require(path.join(ROOT, 'shared/store.js'));
 
-function createMockChrome() {
+function createMockChrome(options = {}) {
   const storageData = {};
   const changeListeners = [];
   const messageListeners = [];
+  const installedListeners = [];
+  const startupListeners = [];
+  const permAddedListeners = [];
+  const permRemovedListeners = [];
   const createdTabs = [];
   const removedTabs = [];
   const updatedTabs = [];
+  const executedScripts = [];
+  const badgeHistory = [];
+  let hostPermissionsGranted = options.hostPermissionsGranted ?? true;
+  let openTabs = options.openTabs || [{ id: 303, active: true, url: 'https://example.com/' }];
+  const failScriptTabIds = new Set(options.failScriptTabIds || []);
 
   const mockChrome = {
     runtime: {
@@ -47,6 +56,70 @@ function createMockChrome() {
         addListener(fn) {
           messageListeners.push(fn);
         }
+      },
+      onInstalled: {
+        addListener(fn) {
+          installedListeners.push(fn);
+        }
+      },
+      onStartup: {
+        addListener(fn) {
+          startupListeners.push(fn);
+        }
+      }
+    },
+    permissions: {
+      contains(_query, cb) {
+        if (cb) cb(hostPermissionsGranted);
+      },
+      request(_query, cb) {
+        if (cb) cb(hostPermissionsGranted);
+      },
+      onAdded: {
+        addListener(fn) {
+          permAddedListeners.push(fn);
+        },
+        removeListener(fn) {
+          const idx = permAddedListeners.indexOf(fn);
+          if (idx >= 0) permAddedListeners.splice(idx, 1);
+        }
+      },
+      onRemoved: {
+        addListener(fn) {
+          permRemovedListeners.push(fn);
+        },
+        removeListener(fn) {
+          const idx = permRemovedListeners.indexOf(fn);
+          if (idx >= 0) permRemovedListeners.splice(idx, 1);
+        }
+      }
+    },
+    action: {
+      setBadgeText(details) {
+        badgeHistory.push({ type: 'text', text: details.text });
+      },
+      setBadgeBackgroundColor(details) {
+        badgeHistory.push({ type: 'bg', color: details.color });
+      },
+      setBadgeTextColor(details) {
+        badgeHistory.push({ type: 'color', color: details.color });
+      }
+    },
+    scripting: {
+      executeScript(injection, cb) {
+        if (failScriptTabIds.has(injection.target.tabId)) {
+          executedScripts.push({ ...injection, failed: true });
+          const err = new Error('Cannot access restricted tab');
+          if (cb) {
+            mockChrome.runtime.lastError = { message: err.message };
+            cb(undefined);
+            mockChrome.runtime.lastError = null;
+            return;
+          }
+          return Promise.reject(err);
+        }
+        executedScripts.push(injection);
+        if (cb) cb([]);
       }
     },
     tabs: {
@@ -63,7 +136,11 @@ function createMockChrome() {
         updatedTabs.push({ tabId, props });
         if (cb) cb({ id: tabId, ...props });
       },
-      query(_queryInfo, cb) {
+      query(queryInfo, cb) {
+        if (queryInfo && Array.isArray(queryInfo.url)) {
+          if (cb) cb(openTabs);
+          return;
+        }
         if (cb) cb([{ id: 303, active: true }]);
       }
     },
@@ -103,7 +180,33 @@ function createMockChrome() {
     }
   };
 
-  return { mockChrome, storageData, createdTabs, removedTabs, updatedTabs };
+  return {
+    mockChrome,
+    storageData,
+    createdTabs,
+    removedTabs,
+    updatedTabs,
+    executedScripts,
+    badgeHistory,
+    setHostPermissionsGranted(val) {
+      hostPermissionsGranted = Boolean(val);
+    },
+    setOpenTabs(tabs) {
+      openTabs = tabs;
+    },
+    triggerInstalled(details) {
+      for (const fn of installedListeners) fn(details);
+    },
+    triggerStartup() {
+      for (const fn of startupListeners) fn();
+    },
+    triggerPermissionsAdded(perms) {
+      for (const fn of permAddedListeners) fn(perms);
+    },
+    triggerPermissionsRemoved(perms) {
+      for (const fn of permRemovedListeners) fn(perms);
+    }
+  };
 }
 
 test('Manifest 文件结构与所有引用资源完整性校验', () => {
@@ -117,9 +220,15 @@ test('Manifest 文件结构与所有引用资源完整性校验', () => {
   assert.equal(chromeManifest.background.service_worker, 'background.js');
   assert.equal(chromeManifest.background.scripts, undefined);
 
-  // Firefox 使用 scripts 与 gecko.id
+  // Firefox 使用 scripts、scripting 权限与 gecko.id；Chrome 保持最小权限不变
+  assert.deepEqual(chromeManifest.permissions, ['storage']);
+  assert.deepEqual(firefoxManifest.permissions, ['storage', 'scripting']);
   assert.deepEqual(firefoxManifest.background.scripts, ['background.js']);
   assert.ok(firefoxManifest.browser_specific_settings?.gecko?.id);
+
+  // 引导页资源存在
+  assert.ok(fs.existsSync(path.join(ROOT, 'onboarding/onboarding.html')));
+  assert.ok(fs.existsSync(path.join(ROOT, 'onboarding/onboarding.js')));
 
   // 校验两个 manifest 引用的所有本地文件存在
   for (const manifest of [chromeManifest, firefoxManifest]) {
@@ -147,7 +256,8 @@ test('所有 JS 文件语法检查（无 SyntaxError）', () => {
     'shared/panel.js',
     'content/dock.js',
     'popup/popup.js',
-    'launcher/launch.js'
+    'launcher/launch.js',
+    'onboarding/onboarding.js'
   ];
   for (const rel of jsFiles) {
     const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -374,6 +484,109 @@ test('background.js 消息路由：网页直开、自定义协议透传 openerTa
   assert.equal(createdTabs.length, 4);
 });
 
+async function flushMicrotasks() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+test('background.js Firefox 权限引导：首次安装开引导页与角标、更新不弹页、Chrome 静默跳过', async () => {
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const runBg = (mockChrome) => {
+    vm.runInNewContext(bgCode, {
+      chrome: mockChrome,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      Set,
+      Promise,
+      Error
+    });
+  };
+
+  // 1. Firefox 首次安装且缺少主机权限 -> 打开 onboarding.html 一次并设置 '!' 角标
+  const ffEnv = createMockChrome({ hostPermissionsGranted: false });
+  runBg(ffEnv.mockChrome);
+  await flushMicrotasks();
+  assert.equal(ffEnv.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '!');
+  assert.equal(ffEnv.createdTabs.length, 0);
+
+  ffEnv.triggerInstalled({ reason: 'install' });
+  await flushMicrotasks();
+  assert.equal(ffEnv.createdTabs.length, 1);
+  assert.equal(ffEnv.createdTabs[0].url, 'chrome-extension://mock-ext-id/onboarding/onboarding.html');
+  assert.equal(ffEnv.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '!');
+
+  // 2. 扩展更新（reason === 'update'）即使缺少权限也不打开引导页，仅保留角标
+  ffEnv.triggerInstalled({ reason: 'update' });
+  await flushMicrotasks();
+  assert.equal(ffEnv.createdTabs.length, 1);
+  assert.equal(ffEnv.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '!');
+
+  // 3. 启动检查（onStartup）同步角标
+  ffEnv.setHostPermissionsGranted(true);
+  ffEnv.triggerStartup();
+  await flushMicrotasks();
+  assert.equal(ffEnv.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '');
+
+  // 4. Chrome/Edge 首次安装（已拥有主机权限）-> 不开引导页、不显示角标
+  const chromeEnv = createMockChrome({ hostPermissionsGranted: true });
+  runBg(chromeEnv.mockChrome);
+  chromeEnv.triggerInstalled({ reason: 'install' });
+  await flushMicrotasks();
+  assert.equal(chromeEnv.createdTabs.length, 0);
+  assert.equal(chromeEnv.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '');
+});
+
+test('background.js 权限变更监听：permissions.onAdded 清角标并注入已开网页，onRemoved 恢复角标', async () => {
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.firefox.json'), 'utf8'));
+  const expectedScripts = firefoxManifest.content_scripts[0].js;
+
+  const env = createMockChrome({
+    hostPermissionsGranted: false,
+    openTabs: [
+      { id: 11, url: 'https://github.com/symudo/quicklaunch-dock' },
+      { id: 12, url: 'https://addons.mozilla.org/' }, // 模拟受限标签页注入失败
+      { id: 13, url: 'http://localhost:3000/' },
+      { id: 14, url: 'about:addons' } // 非网页协议应跳过
+    ],
+    failScriptTabIds: [12]
+  });
+
+  vm.runInNewContext(bgCode, {
+    chrome: env.mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  });
+  await flushMicrotasks();
+  assert.equal(env.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '!');
+
+  // 权限尚未授予时触发 onAdded 不应注入脚本
+  env.triggerPermissionsAdded({ origins: ['https://example.com/*'] });
+  await flushMicrotasks();
+  assert.equal(env.executedScripts.length, 0);
+
+  // 用户批准全部网站权限 -> 清除角标并向所有 http/https 已开标签页注入内容脚本（容忍单个受限页失败）
+  env.setHostPermissionsGranted(true);
+  env.triggerPermissionsAdded({ origins: ['http://*/*', 'https://*/*'] });
+  await flushMicrotasks();
+
+  assert.equal(env.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '');
+  const injectedIds = env.executedScripts.map((x) => x.target.tabId);
+  assert.deepEqual(injectedIds, [11, 12, 13]);
+  assert.deepEqual(Array.from(env.executedScripts[0].files), expectedScripts);
+  assert.deepEqual(Array.from(env.executedScripts[2].files), expectedScripts);
+
+  // 用户在扩展设置中撤销权限 -> permissions.onRemoved 恢复 '!' 角标
+  env.setHostPermissionsGranted(false);
+  env.triggerPermissionsRemoved({ origins: ['http://*/*', 'https://*/*'] });
+  await flushMicrotasks();
+  assert.equal(env.badgeHistory.filter((x) => x.type === 'text').at(-1)?.text, '!');
+});
+
 test('extract-changelog.mjs：从 CHANGELOG.md 精准提取对应版本更新日志', () => {
   const md = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
   const v131 = extractVersionNotes(md, 'v1.3.1');
@@ -505,10 +718,13 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
     assert.equal(buf.readUInt32LE(0), 0x04034b50, '非标准 ZIP 头部');
     assert.equal(buf.includes(Buffer.from('shared\\')), false, 'ZIP 内不应包含反斜杠路径');
     assert.equal(buf.includes(Buffer.from('shared/panel.js')), true, 'ZIP 内缺少 shared/panel.js');
+    assert.equal(buf.includes(Buffer.from('onboarding/onboarding.html')), true, 'ZIP 内缺少 onboarding/onboarding.html');
+    assert.equal(buf.includes(Buffer.from('onboarding/onboarding.js')), true, 'ZIP 内缺少 onboarding/onboarding.js');
   }
 
   // 验证 dist/firefox/manifest.json 确实是 Firefox 版
   const builtFfManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
+  assert.deepEqual(builtFfManifest.permissions, ['storage', 'scripting']);
 });

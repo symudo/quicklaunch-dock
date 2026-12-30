@@ -2,6 +2,97 @@
   'use strict';
 
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
+  const HOST_PERMISSION_ORIGINS = ['http://*/*', 'https://*/*'];
+
+  function getPermissionsApi() {
+    if (typeof browser !== 'undefined' && browser && browser.permissions) {
+      return { api: browser.permissions, isPromiseApi: true };
+    }
+    if (typeof chrome !== 'undefined' && chrome && chrome.permissions) {
+      return { api: chrome.permissions, isPromiseApi: false };
+    }
+    return null;
+  }
+
+  function checkHostPermissions() {
+    const perms = getPermissionsApi();
+    if (!perms || typeof perms.api.contains !== 'function') {
+      return Promise.resolve(true);
+    }
+    const query = { origins: HOST_PERMISSION_ORIGINS };
+    if (perms.isPromiseApi) {
+      try {
+        return Promise.resolve(perms.api.contains(query))
+          .then((granted) => Boolean(granted))
+          .catch(() => true);
+      } catch (_) {
+        return Promise.resolve(true);
+      }
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(Boolean(value));
+      };
+      try {
+        const maybePromise = perms.api.contains(query, (granted) => {
+          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+            finish(true);
+          } else {
+            finish(granted);
+          }
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(finish, () => finish(true));
+        }
+      } catch (_) {
+        finish(true);
+      }
+    });
+  }
+
+  // 必须在点击事件处理器内同步调用 permissions.request，满足 Firefox 用户手势限制
+  function requestHostPermissionsSync(onResult) {
+    const perms = getPermissionsApi();
+    if (!perms || typeof perms.api.request !== 'function') {
+      onResult(false);
+      return;
+    }
+    const query = { origins: HOST_PERMISSION_ORIGINS };
+    if (perms.isPromiseApi) {
+      try {
+        Promise.resolve(perms.api.request(query)).then(
+          (granted) => onResult(Boolean(granted)),
+          () => onResult(false)
+        );
+      } catch (_) {
+        onResult(false);
+      }
+      return;
+    }
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      onResult(Boolean(value));
+    };
+    try {
+      const maybePromise = perms.api.request(query, (granted) => {
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+          finish(false);
+        } else {
+          finish(granted);
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(finish, () => finish(false));
+      }
+    } catch (_) {
+      finish(false);
+    }
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -87,6 +178,8 @@
       filePicking: false,
       searchFocused: false,
       regDraft: null, // { fileName, skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
+      hostPermissionMissing: false,
+      hostPermissionDeclined: false,
       toast: ''
     };
 
@@ -1420,11 +1513,61 @@
       return body;
     }
 
+    function renderPermissionBanner() {
+      if ((mode !== 'popup' && mode !== 'tab') || !state.hostPermissionMissing) {
+        return null;
+      }
+      const banner = el('div', 'ql-perm-banner');
+      banner.setAttribute('data-role', 'host-permission-banner');
+
+      const info = el('div', 'ql-perm-banner-info');
+      info.appendChild(el('div', 'ql-perm-banner-title', '尚未开启网页边缘栏权限'));
+      info.appendChild(
+        el(
+          'div',
+          'ql-perm-banner-desc',
+          state.hostPermissionDeclined
+            ? '未授予权限，可重试或在 Firefox 扩展管理 → 权限中开启「访问所有网站的数据」'
+            : '授权访问网站后，边缘拉手将立即显示在已打开网页中。'
+        )
+      );
+      banner.appendChild(info);
+
+      const grantBtn = el(
+        'button',
+        'ql-btn is-primary is-sm',
+        state.hostPermissionDeclined ? '重试开启' : '一键开启'
+      );
+      grantBtn.type = 'button';
+      grantBtn.addEventListener('click', () => {
+        grantBtn.disabled = true;
+        requestHostPermissionsSync((granted) => {
+          grantBtn.disabled = false;
+          if (granted) {
+            state.hostPermissionMissing = false;
+            state.hostPermissionDeclined = false;
+            render();
+            showToast('已开启网站访问权限，网页边缘栏已就绪');
+          } else {
+            state.hostPermissionMissing = true;
+            state.hostPermissionDeclined = true;
+            render();
+          }
+        });
+      });
+      banner.appendChild(grantBtn);
+      return banner;
+    }
+
     function render() {
       itemsHostRef = null;
       layoutBtnRef = null;
       panel.textContent = '';
       panel.appendChild(renderHeader());
+      const permBanner = renderPermissionBanner();
+      if (permBanner) {
+        panel.appendChild(permBanner);
+      }
       if (state.view === 'form') {
         panel.appendChild(renderFormView());
       } else if (state.view === 'settings') {
@@ -1474,11 +1617,44 @@
     }
     panel.addEventListener('keydown', onPanelKeydown);
 
+    const shouldCheckHostPermissions = mode === 'popup' || mode === 'tab';
+
+    async function refreshHostPermissionState() {
+      if (!shouldCheckHostPermissions) return;
+      const granted = await checkHostPermissions();
+      const nextMissing = !granted;
+      if (nextMissing !== state.hostPermissionMissing) {
+        state.hostPermissionMissing = nextMissing;
+        if (granted) {
+          state.hostPermissionDeclined = false;
+        }
+        render();
+      }
+    }
+
+    function onPermissionsChanged() {
+      refreshHostPermissionState().catch(() => {});
+    }
+
+    const permsInfo = shouldCheckHostPermissions ? getPermissionsApi() : null;
+    if (permsInfo && permsInfo.api) {
+      if (permsInfo.api.onAdded && typeof permsInfo.api.onAdded.addListener === 'function') {
+        permsInfo.api.onAdded.addListener(onPermissionsChanged);
+      }
+      if (permsInfo.api.onRemoved && typeof permsInfo.api.onRemoved.addListener === 'function') {
+        permsInfo.api.onRemoved.addListener(onPermissionsChanged);
+      }
+    }
+
     async function init() {
       try {
-        const data = await store.loadAll();
+        const [data, hasHostAccess] = await Promise.all([
+          store.loadAll(),
+          shouldCheckHostPermissions ? checkHostPermissions() : Promise.resolve(true)
+        ]);
         state.items = data.items;
         state.settings = data.settings;
+        state.hostPermissionMissing = shouldCheckHostPermissions && !hasHostAccess;
         notifySettings();
         render();
         if (mode === 'popup' && !didPopupAutoFocus && searchInputRef) {
@@ -1506,6 +1682,14 @@
       handleEscape,
       destroy() {
         unsubscribe();
+        if (permsInfo && permsInfo.api) {
+          if (permsInfo.api.onAdded && typeof permsInfo.api.onAdded.removeListener === 'function') {
+            permsInfo.api.onAdded.removeListener(onPermissionsChanged);
+          }
+          if (permsInfo.api.onRemoved && typeof permsInfo.api.onRemoved.removeListener === 'function') {
+            permsInfo.api.onRemoved.removeListener(onPermissionsChanged);
+          }
+        }
         panel.removeEventListener('keydown', onPanelKeydown);
         window.removeEventListener('dragend', resetFileDragOverlay);
         window.removeEventListener('drop', resetFileDragOverlay);

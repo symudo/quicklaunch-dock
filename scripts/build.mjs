@@ -11,7 +11,8 @@ const EXTENSION_ENTRIES = [
   'shared',
   'content',
   'popup',
-  'launcher'
+  'launcher',
+  'onboarding'
 ];
 
 function crc32(buf) {

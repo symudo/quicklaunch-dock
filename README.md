@@ -24,7 +24,7 @@
 1. 下载云端构建产物 `quicklaunch-dock-firefox.zip`。
 2. **临时测试**：打开 `about:debugging#/runtime/this-firefox` → 点击「临时载入附加组件」→ 选择解压目录中的 `manifest.json`。
 3. **长期永久使用**：将 `quicklaunch-dock-firefox.zip` 上传至 [Mozilla Add-ons Developer Hub](https://addons.mozilla.org/developers/) 选择「自行分发（Self-distribution）」自动免费签名获取 `.xpi` 安装包。
-4. 安装后在 Firefox 扩展管理 → 权限中开启「访问所有网站的数据」，即可在所有网页显示边缘悬浮拉手。
+4. **首次开启边缘栏**：首次安装后会自动打开引导页，点击「一键开启网页边缘栏」并同意权限请求，即可无需刷新立即在所有已打开网页显示边缘悬浮拉手；若当时关闭了引导页，工具栏图标会显示 `!` 角标，随时点击图标在弹窗顶部也可一键开启（或在 Firefox 扩展管理 → 权限中手动开启「访问所有网站的数据」）。
 
 ## 云端构建与测试
 

@@ -883,6 +883,43 @@
       color: var(--ql-text);
     }
 
+    .ql-perm-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--ql-border);
+      background: rgba(245, 158, 11, 0.12);
+      color: var(--ql-text);
+      flex-shrink: 0;
+    }
+
+    .ql-perm-banner-info {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .ql-perm-banner-title {
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+
+    .ql-perm-banner-desc {
+      font-size: 11px;
+      color: var(--ql-text-muted);
+      line-height: 1.4;
+    }
+
+    .ql-perm-banner .ql-btn {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
     .ql-btn-wrap {
       display: flex;
       flex-wrap: wrap;

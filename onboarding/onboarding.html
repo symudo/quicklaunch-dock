@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuickLaunch Dock — 开启网页边缘栏</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --surface: #f8fafc;
+      --border: rgba(15, 23, 42, 0.10);
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #4f46e5;
+      --accent-hover: #4338ca;
+      --accent-soft: rgba(79, 70, 229, 0.10);
+      --success: #059669;
+      --success-soft: rgba(5, 150, 105, 0.12);
+      --warning: #b45309;
+      --warning-soft: rgba(245, 158, 11, 0.14);
+      --shadow: 0 18px 44px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f111a;
+        --card: #1a1d2b;
+        --surface: #232636;
+        --border: rgba(255, 255, 255, 0.11);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #6366f1;
+        --accent-hover: #818cf8;
+        --accent-soft: rgba(99, 102, 241, 0.20);
+        --success: #34d399;
+        --success-soft: rgba(52, 211, 153, 0.16);
+        --warning: #fbbf24;
+        --warning-soft: rgba(251, 191, 36, 0.16);
+        --shadow: 0 20px 48px rgba(0, 0, 0, 0.45), 0 2px 10px rgba(0, 0, 0, 0.30);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
+      padding: 24px;
+      line-height: 1.55;
+    }
+    .card {
+      width: 100%;
+      max-width: 500px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 30px 28px;
+      box-shadow: var(--shadow);
+    }
+    .hero {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .icon {
+      width: 50px;
+      height: 50px;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #3b82f6, #7c3aed);
+      color: #fff;
+      font-size: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 6px 16px rgba(79, 70, 229, 0.30);
+    }
+    .badge-pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 99px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .badge-pill.is-success {
+      background: var(--success-soft);
+      color: var(--success);
+    }
+    .badge-pill.is-warning {
+      background: var(--warning-soft);
+      color: var(--warning);
+    }
+    h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+    .desc {
+      margin: 0 0 18px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .points {
+      margin: 0 0 20px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .points li {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+    }
+    .points .dot {
+      flex-shrink: 0;
+      width: 18px;
+      text-align: center;
+    }
+    .notice {
+      margin: 0 0 18px;
+      padding: 12px 14px;
+      border-radius: 11px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      display: none;
+    }
+    .notice.is-visible {
+      display: block;
+    }
+    .notice.is-success {
+      background: var(--success-soft);
+      color: var(--success);
+      border: 1px solid rgba(5, 150, 105, 0.25);
+    }
+    .notice.is-warning {
+      background: var(--warning-soft);
+      color: var(--warning);
+      border: 1px solid rgba(245, 158, 11, 0.30);
+    }
+    .notice-sub {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover {
+      background: var(--surface);
+    }
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .hidden {
+      display: none !important;
+    }
+    .footer-note {
+      margin: 18px 0 0;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="hero">
+      <div class="icon" aria-hidden="true">⚡</div>
+      <div>
+        <span id="statusBadge" class="badge-pill">Firefox 首次安装引导</span>
+        <h1 id="title">一步开启 QuickLaunch Dock 边缘快捷栏</h1>
+      </div>
+    </div>
+
+    <p id="description" class="desc">
+      Firefox Manifest V3 默认不会自动授予扩展「访问所有网站的数据」权限，因此在授权前网页边缘拉手不会显示。点击下方按钮完成一次授权，即可立即在所有已打开网页中显示边缘快捷栏。
+    </p>
+
+    <ul id="featureList" class="points">
+      <li>
+        <span class="dot" aria-hidden="true">✨</span>
+        <span><strong>无需刷新页面</strong>：授权后立即为当前已打开的网页注入边缘悬浮拉手。</span>
+      </li>
+      <li>
+        <span class="dot" aria-hidden="true">🔒</span>
+        <span><strong>纯本地零联网</strong>：权限仅用于在网页边缘渲染启动栏，绝不收集或上传任何浏览数据。</span>
+      </li>
+      <li>
+        <span class="dot" aria-hidden="true">⌨️</span>
+        <span><strong>随时可调整</strong>：之后也可随时在 Firefox 扩展管理中修改权限，或使用 <kbd>Alt+Q</kbd> 打开浮窗。</span>
+      </li>
+    </ul>
+
+    <div id="successNotice" class="notice is-success" role="status">
+      <div><strong>已成功开启网站访问权限！</strong></div>
+      <div class="notice-sub">QuickLaunch Dock 边缘拉手已自动激活到您已打开的网页标签页中，无需手动刷新。您可以现在切换到任意网页体验，或打开快捷面板管理常用协议。</div>
+    </div>
+
+    <div id="declinedNotice" class="notice is-warning" role="status">
+      <div><strong>尚未授予网站访问权限</strong></div>
+      <div class="notice-sub">您可以再次点击下方按钮重试；或手动打开 <strong>Firefox 扩展管理（about:addons）→ QuickLaunch Dock → 权限</strong>，开启「访问所有网站的数据」。</div>
+    </div>
+
+    <div class="actions">
+      <button id="grantBtn" class="btn primary" type="button">一键开启网页边缘栏</button>
+      <button id="openPanelBtn" class="btn primary hidden" type="button">打开快捷启动面板</button>
+      <button id="closeBtn" class="btn" type="button">稍后再说</button>
+    </div>
+
+    <p class="footer-note">
+      提示：若您暂时关闭此页，工具栏图标上的「!」角标会提醒您，随时点击图标即可在弹窗顶部一键开启。
+    </p>
+  </main>
+
+  <script src="./onboarding.js"></script>
+</body>
+</html>
