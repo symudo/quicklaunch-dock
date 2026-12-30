@@ -131,7 +131,8 @@
   }
 
   function createAvatarNode(item, protocol) {
-    const avatar = el('div', 'ql-avatar');
+    const avatar = el('span', 'ql-avatar');
+    avatar.setAttribute('aria-hidden', 'true');
     if (item.iconType === 'emoji' && item.iconValue) {
       avatar.classList.add('is-emoji');
       avatar.textContent = item.iconValue;
@@ -141,7 +142,7 @@
       avatar.classList.add('is-image');
       const img = document.createElement('img');
       img.src = item.iconValue;
-      img.alt = item.name;
+      img.alt = '';
       img.onerror = () => {
         avatar.classList.remove('is-image');
         avatar.textContent = '';
@@ -174,6 +175,7 @@
       editingId: null,
       confirmDelete: false,
       search: '',
+      activeIndex: 0,
       pinned: false,
       filePicking: false,
       searchFocused: false,
@@ -401,6 +403,13 @@
     }
 
     let toastEl = null;
+    function createToastEl() {
+      const node = el('div', 'ql-toast ql-hidden');
+      node.setAttribute('role', 'status');
+      node.setAttribute('aria-live', 'polite');
+      return node;
+    }
+
     function renderToastOnly() {
       if (!toastEl) return;
       if (state.toast) {
@@ -426,6 +435,7 @@
     }
 
     function finishAfterLaunch(item) {
+      state.activeIndex = 0;
       if (mode === 'dock' && !state.pinned && (state.search.trim() || state.searchFocused)) {
         state.search = '';
         state.searchFocused = false;
@@ -437,6 +447,8 @@
           renderItemsContainer(itemsHostRef);
         }
         notifyLock();
+      } else if (itemsHostRef) {
+        syncActiveItem(false);
       }
       showToast('正在打开 ' + item.name + '...');
       if (typeof opts.onLaunched === 'function') {
@@ -469,6 +481,7 @@
 
       const brand = el('div', 'ql-brand');
       const dot = el('span', 'ql-brand-dot', '⚡');
+      dot.setAttribute('aria-hidden', 'true');
       const titleText =
         state.view === 'form'
           ? state.editingId
@@ -489,6 +502,7 @@
         const backBtn = el('button', 'ql-icon-btn', '✕');
         backBtn.type = 'button';
         backBtn.title = '返回';
+        backBtn.setAttribute('aria-label', '返回');
         backBtn.addEventListener('click', () => {
           state.view = 'list';
           state.editingId = null;
@@ -498,16 +512,19 @@
         });
         actions.appendChild(backBtn);
       } else {
+        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
         const layoutBtn = el(
           'button',
           'ql-icon-btn',
           state.settings.layout === 'grid' ? '☰' : '⊞'
         );
         layoutBtn.type = 'button';
-        layoutBtn.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
+        layoutBtn.title = layoutLabel;
+        layoutBtn.setAttribute('aria-label', layoutLabel);
         layoutBtn.addEventListener('click', () => {
           runSafe(async () => {
             const nextLayout = state.settings.layout === 'grid' ? 'list' : 'grid';
+            state.activeIndex = 0;
             state.settings = await store.saveSettings({ layout: nextLayout });
             render();
           });
@@ -516,9 +533,12 @@
         actions.appendChild(layoutBtn);
 
         if (mode === 'dock') {
+          const pinLabel = state.pinned ? '取消固定面板' : '固定展开面板';
           const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''), '📌');
           pinBtn.type = 'button';
-          pinBtn.title = state.pinned ? '取消固定面板' : '固定展开面板';
+          pinBtn.title = pinLabel;
+          pinBtn.setAttribute('aria-label', pinLabel);
+          pinBtn.setAttribute('aria-pressed', String(state.pinned));
           pinBtn.addEventListener('click', () => {
             state.pinned = !state.pinned;
             render();
@@ -529,6 +549,7 @@
         const settingsBtn = el('button', 'ql-icon-btn', '⚙');
         settingsBtn.type = 'button';
         settingsBtn.title = '设置与备份';
+        settingsBtn.setAttribute('aria-label', '设置与备份');
         settingsBtn.addEventListener('click', () => {
           state.view = 'settings';
           render();
@@ -538,6 +559,7 @@
         const addBtn = el('button', 'ql-icon-btn is-primary', '+');
         addBtn.type = 'button';
         addBtn.title = '新增快捷方式';
+        addBtn.setAttribute('aria-label', '新增快捷方式');
         addBtn.addEventListener('click', () => {
           state.view = 'form';
           state.editingId = null;
@@ -608,6 +630,54 @@
       });
     }
 
+    function syncActiveItem(shouldScroll) {
+      if (!itemsHostRef) return;
+      const nodes = itemsHostRef.querySelectorAll('.ql-row, .ql-card');
+      nodes.forEach((node, idx) => {
+        const isActive = idx === state.activeIndex;
+        node.classList.toggle('is-active', isActive);
+        const launchBtn = node.querySelector('.ql-row-launch, .ql-card-launch');
+        if (launchBtn) {
+          if (isActive) {
+            launchBtn.setAttribute('aria-current', 'true');
+          } else {
+            launchBtn.removeAttribute('aria-current');
+          }
+        }
+        if (isActive && shouldScroll && typeof node.scrollIntoView === 'function') {
+          node.scrollIntoView({ block: 'nearest' });
+        }
+      });
+    }
+
+    function computeNextActiveIndex(key, total, isGrid) {
+      if (total <= 0) return -1;
+      const cur = state.activeIndex >= 0 && state.activeIndex < total ? state.activeIndex : 0;
+      const cols = 3;
+      if (key === 'Home') return 0;
+      if (key === 'End') return total - 1;
+      if (!isGrid) {
+        if (key === 'ArrowDown') return (cur + 1) % total;
+        if (key === 'ArrowUp') return (cur - 1 + total) % total;
+        return cur;
+      }
+      if (key === 'ArrowRight') return (cur + 1) % total;
+      if (key === 'ArrowLeft') return (cur - 1 + total) % total;
+      if (key === 'ArrowDown') {
+        if (cur + cols < total) return cur + cols;
+        const lastRowStart = Math.floor((total - 1) / cols) * cols;
+        if (cur < lastRowStart) return total - 1;
+        return cur % cols;
+      }
+      if (key === 'ArrowUp') {
+        if (cur - cols >= 0) return cur - cols;
+        const col = cur % cols;
+        const lastInCol = col + Math.floor((total - 1 - col) / cols) * cols;
+        return lastInCol !== cur ? lastInCol : total - 1;
+      }
+      return cur;
+    }
+
     function renderListView() {
       const frag = document.createDocumentFragment();
       hasSearchBarRendered = state.items.length > 0;
@@ -618,6 +688,7 @@
         const input = el('input', 'ql-input');
         input.type = 'search';
         input.placeholder = '搜索名称或协议，按回车直接打开...';
+        input.setAttribute('aria-label', '搜索快捷方式');
         input.value = state.search;
         input.addEventListener('focus', () => {
           state.searchFocused = true;
@@ -629,16 +700,34 @@
         });
         input.addEventListener('input', (e) => {
           state.search = e.target.value;
+          state.activeIndex = 0;
           notifyLock();
           renderItemsContainer(itemsHost);
         });
         input.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          const matched = getFilteredItems();
+          if (matched.length === 0) return;
+          const isGrid = state.settings.layout !== 'list';
+          const isEmptyInput = input.value.length === 0;
+
           if (e.key === 'Enter') {
-            const matched = getFilteredItems();
-            if (matched.length > 0) {
-              e.preventDefault();
-              handleLaunch(matched[0]);
-            }
+            e.preventDefault();
+            const targetIdx =
+              state.activeIndex >= 0 && state.activeIndex < matched.length ? state.activeIndex : 0;
+            handleLaunch(matched[targetIdx]);
+            return;
+          }
+
+          if (
+            e.key === 'ArrowDown' ||
+            e.key === 'ArrowUp' ||
+            (isGrid && isEmptyInput && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) ||
+            (isEmptyInput && (e.key === 'Home' || e.key === 'End'))
+          ) {
+            e.preventDefault();
+            state.activeIndex = computeNextActiveIndex(e.key, matched.length, isGrid);
+            syncActiveItem(true);
           }
         });
         searchInputRef = input;
@@ -652,7 +741,7 @@
       renderItemsContainer(itemsHost);
       body.appendChild(itemsHost);
 
-      toastEl = el('div', 'ql-toast ql-hidden');
+      toastEl = createToastEl();
       body.appendChild(toastEl);
       renderToastOnly();
 
@@ -709,30 +798,44 @@
       const canDragSort = !kw && filtered.length > 1;
 
       if (filtered.length === 0) {
+        state.activeIndex = -1;
         const empty = el('div', 'ql-empty');
         empty.appendChild(el('div', 'ql-empty-desc', '没有匹配的快捷方式'));
         host.appendChild(empty);
         return;
       }
 
+      if (state.activeIndex < 0) {
+        state.activeIndex = 0;
+      } else if (state.activeIndex >= filtered.length) {
+        state.activeIndex = filtered.length - 1;
+      }
+
       if (state.settings.layout === 'list') {
         const list = el('div', 'ql-list');
-        filtered.forEach((item) => {
-          const row = el('div', 'ql-row');
-          row.title = item.name + '\n' + item.url;
-          row.addEventListener('click', () => handleLaunch(item));
+        filtered.forEach((item, idx) => {
+          const isActive = idx === state.activeIndex;
+          const row = el('div', 'ql-row' + (isActive ? ' is-active' : ''));
           if (canDragSort) bindDragSort(row, item.id);
 
-          row.appendChild(createAvatarNode(item, protocol));
+          const launchBtn = el('button', 'ql-row-launch');
+          launchBtn.type = 'button';
+          launchBtn.title = item.name + '\n' + item.url;
+          if (isActive) launchBtn.setAttribute('aria-current', 'true');
+          launchBtn.addEventListener('click', () => handleLaunch(item));
 
-          const info = el('div', 'ql-row-info');
-          info.appendChild(el('div', 'ql-row-name', item.name));
-          info.appendChild(el('div', 'ql-row-url', item.url));
-          row.appendChild(info);
+          launchBtn.appendChild(createAvatarNode(item, protocol));
+
+          const info = el('span', 'ql-row-info');
+          info.appendChild(el('span', 'ql-row-name', item.name));
+          info.appendChild(el('span', 'ql-row-url', item.url));
+          launchBtn.appendChild(info);
+          row.appendChild(launchBtn);
 
           const editBtn = el('button', 'ql-row-edit', '✎');
           editBtn.type = 'button';
-          editBtn.title = '编辑';
+          editBtn.title = '编辑 ' + item.name;
+          editBtn.setAttribute('aria-label', '编辑 ' + item.name);
           editBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             state.view = 'form';
@@ -747,18 +850,25 @@
         host.appendChild(list);
       } else {
         const grid = el('div', 'ql-grid');
-        filtered.forEach((item) => {
-          const card = el('div', 'ql-card');
-          card.title = item.name + '\n' + item.url;
-          card.addEventListener('click', () => handleLaunch(item));
+        filtered.forEach((item, idx) => {
+          const isActive = idx === state.activeIndex;
+          const card = el('div', 'ql-card' + (isActive ? ' is-active' : ''));
           if (canDragSort) bindDragSort(card, item.id);
 
-          card.appendChild(createAvatarNode(item, protocol));
-          card.appendChild(el('div', 'ql-card-name', item.name));
+          const launchBtn = el('button', 'ql-card-launch');
+          launchBtn.type = 'button';
+          launchBtn.title = item.name + '\n' + item.url;
+          if (isActive) launchBtn.setAttribute('aria-current', 'true');
+          launchBtn.addEventListener('click', () => handleLaunch(item));
+
+          launchBtn.appendChild(createAvatarNode(item, protocol));
+          launchBtn.appendChild(el('span', 'ql-card-name', item.name));
+          card.appendChild(launchBtn);
 
           const editBtn = el('button', 'ql-card-edit', '✎');
           editBtn.type = 'button';
-          editBtn.title = '编辑';
+          editBtn.title = '编辑 ' + item.name;
+          editBtn.setAttribute('aria-label', '编辑 ' + item.name);
           editBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             state.view = 'form';
@@ -895,6 +1005,7 @@
           QUICK_EMOJIS.forEach((em) => {
             const chip = el('button', 'ql-chip', em);
             chip.type = 'button';
+            chip.setAttribute('aria-label', '选择图标 ' + em);
             chip.addEventListener('click', () => {
               iconDraft.emoji = em;
               emojiInput.value = em;
@@ -947,12 +1058,16 @@
       }
 
       types.forEach((t) => {
-        const btn = el('button', 'ql-seg-btn' + (formState.iconType === t.key ? ' is-active' : ''), t.label);
+        const isSelected = formState.iconType === t.key;
+        const btn = el('button', 'ql-seg-btn' + (isSelected ? ' is-active' : ''), t.label);
         btn.type = 'button';
+        btn.setAttribute('aria-pressed', String(isSelected));
         btn.addEventListener('click', () => {
           formState.iconType = t.key;
           Array.from(seg.children).forEach((c, idx) => {
-            c.classList.toggle('is-active', types[idx].key === t.key);
+            const active = types[idx].key === t.key;
+            c.classList.toggle('is-active', active);
+            c.setAttribute('aria-pressed', String(active));
           });
           renderIconDetail();
         });
@@ -973,6 +1088,7 @@
         const upBtn = el('button', 'ql-btn is-sm', '↑');
         upBtn.type = 'button';
         upBtn.title = '前移一位';
+        upBtn.setAttribute('aria-label', '前移一位');
         upBtn.addEventListener('click', () => {
           runSafe(async () => {
             const oldIdx = state.items.findIndex((x) => x.id === existing.id);
@@ -985,6 +1101,7 @@
         const downBtn = el('button', 'ql-btn is-sm', '↓');
         downBtn.type = 'button';
         downBtn.title = '后移一位';
+        downBtn.setAttribute('aria-label', '后移一位');
         downBtn.addEventListener('click', () => {
           runSafe(async () => {
             const oldIdx = state.items.findIndex((x) => x.id === existing.id);
@@ -1092,7 +1209,7 @@
       });
 
       body.appendChild(form);
-      toastEl = el('div', 'ql-toast ql-hidden');
+      toastEl = createToastEl();
       body.appendChild(toastEl);
       renderToastOnly();
 
@@ -1109,8 +1226,10 @@
         field.appendChild(el('label', 'ql-label', labelText));
         const seg = el('div', 'ql-seg' + (isTwo ? ' is-two' : ''));
         optionsList.forEach((opt) => {
-          const btn = el('button', 'ql-seg-btn' + (currentValue === opt.value ? ' is-active' : ''), opt.label);
+          const isSelected = currentValue === opt.value;
+          const btn = el('button', 'ql-seg-btn' + (isSelected ? ' is-active' : ''), opt.label);
           btn.type = 'button';
+          btn.setAttribute('aria-pressed', String(isSelected));
           btn.addEventListener('click', () => {
             runSafe(() => onSelect(opt.value));
           });
@@ -1235,6 +1354,7 @@
             const rmBtn = el('button', 'ql-host-remove', '×');
             rmBtn.type = 'button';
             rmBtn.title = `取消隐藏 ${h}`;
+            rmBtn.setAttribute('aria-label', `取消隐藏 ${h}`);
             rmBtn.addEventListener('click', () => {
               runSafe(async () => {
                 state.settings = await store.toggleHiddenHost(h, false);
@@ -1344,7 +1464,7 @@
       wrap.appendChild(tip);
 
       body.appendChild(wrap);
-      toastEl = el('div', 'ql-toast ql-hidden');
+      toastEl = createToastEl();
       body.appendChild(toastEl);
       renderToastOnly();
       return body;
@@ -1507,7 +1627,7 @@
       wrap.appendChild(footer);
 
       body.appendChild(wrap);
-      toastEl = el('div', 'ql-toast ql-hidden');
+      toastEl = createToastEl();
       body.appendChild(toastEl);
       renderToastOnly();
       return body;
@@ -1587,10 +1707,31 @@
         return;
       }
       if (layoutBtnRef) {
+        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
         layoutBtnRef.textContent = state.settings.layout === 'grid' ? '☰' : '⊞';
-        layoutBtnRef.title = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
+        layoutBtnRef.title = layoutLabel;
+        layoutBtnRef.setAttribute('aria-label', layoutLabel);
       }
       renderItemsContainer(itemsHostRef);
+    }
+
+    function focusPrimary() {
+      if (searchInputRef) {
+        searchInputRef.focus();
+        return true;
+      }
+      const firstFocusable = panel.querySelector(
+        'input:not([type="hidden"]):not(.ql-hidden), button:not(:disabled), [tabindex]:not([tabindex="-1"])'
+      );
+      if (firstFocusable) {
+        firstFocusable.focus();
+        return true;
+      }
+      return false;
+    }
+
+    function canDismissOnEscape() {
+      return !state.pinned && !state.filePicking && state.view === 'list' && !state.search.trim();
     }
 
     function handleEscape() {
@@ -1599,12 +1740,16 @@
         state.editingId = null;
         state.confirmDelete = false;
         state.regDraft = null;
+        state.activeIndex = 0;
         render();
+        focusPrimary();
         return true;
       }
       if (state.search.trim()) {
         state.search = '';
+        state.activeIndex = 0;
         render();
+        focusPrimary();
         return true;
       }
       return false;
@@ -1657,21 +1802,37 @@
         state.hostPermissionMissing = shouldCheckHostPermissions && !hasHostAccess;
         notifySettings();
         render();
+        if (typeof opts.onReady === 'function') {
+          opts.onReady();
+        }
         if (mode === 'popup' && !didPopupAutoFocus && searchInputRef) {
           didPopupAutoFocus = true;
           setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
         }
       } catch (err) {
         render();
+        if (typeof opts.onReady === 'function') {
+          opts.onReady();
+        }
         showToast((err && err.message) || '读取配置失败');
       }
     }
 
     const unsubscribe = store.onChange((data) => {
-      state.items = data.items;
-      state.settings = data.settings;
-      notifySettings();
-      if (state.view === 'list') {
+      if (!data || typeof data !== 'object') return;
+      const itemsChanged = Object.prototype.hasOwnProperty.call(data, 'items');
+      const settingsChanged = Object.prototype.hasOwnProperty.call(data, 'settings');
+      const prevLayout = state.settings && state.settings.layout;
+
+      if (itemsChanged) {
+        state.items = data.items;
+      }
+      if (settingsChanged) {
+        state.settings = data.settings;
+        notifySettings();
+      }
+      const layoutChanged = settingsChanged && state.settings.layout !== prevLayout;
+      if (state.view === 'list' && (itemsChanged || layoutChanged)) {
         refreshListInPlace();
       }
     });
@@ -1680,6 +1841,8 @@
 
     return {
       handleEscape,
+      focusPrimary,
+      canDismissOnEscape,
       destroy() {
         unsubscribe();
         if (permsInfo && permsInfo.api) {
@@ -1708,4 +1871,4 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { mountPanel };
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this);
+})(globalThis);

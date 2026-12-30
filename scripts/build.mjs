@@ -15,17 +15,6 @@ const EXTENSION_ENTRIES = [
   'onboarding'
 ];
 
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c ^= buf[i];
-    for (let k = 0; k < 8; k++) {
-      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
-    }
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 function collectFiles(baseDir, currentDir = baseDir, acc = []) {
   const entries = fs.readdirSync(currentDir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -51,7 +40,7 @@ function createZip(sourceDir, outZipPath) {
     const raw = fs.readFileSync(file.fullPath);
     const compressed = zlib.deflateRawSync(raw, { level: 9 });
     const nameBuf = Buffer.from(file.relPath, 'utf8');
-    const crc = crc32(raw);
+    const crc = zlib.crc32(raw);
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
