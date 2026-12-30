@@ -1481,12 +1481,18 @@
         state.settings = data.settings;
         notifySettings();
         render();
+        if (typeof opts.onReady === 'function') {
+          opts.onReady();
+        }
         if (mode === 'popup' && !didPopupAutoFocus && searchInputRef) {
           didPopupAutoFocus = true;
           setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
         }
       } catch (err) {
         render();
+        if (typeof opts.onReady === 'function') {
+          opts.onReady();
+        }
         showToast((err && err.message) || '读取配置失败');
       }
     }

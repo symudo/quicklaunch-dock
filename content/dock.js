@@ -43,6 +43,7 @@
   let isLocked = false;
   let hoverOpenEnabled = true;
   let currentTopPercent = 42;
+  let isSettingsLoaded = false;
   let isHostHidden = false;
   let isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
   let openTimer = null;
@@ -53,8 +54,12 @@
   let didDragMove = false;
   const currentHostname = (window.location && window.location.hostname) || '';
 
+  function isHostVisible() {
+    return isSettingsLoaded && !isHostHidden && !isFullscreen && host.style.display !== 'none';
+  }
+
   function updateVisibility() {
-    const shouldHide = isHostHidden || isFullscreen;
+    const shouldHide = !isSettingsLoaded || isHostHidden || isFullscreen;
     if (shouldHide) {
       clearTimers();
       isOpen = false;
@@ -77,6 +82,7 @@
   }
 
   function positionDrawer() {
+    if (!isOpen || !isHostVisible()) return;
     const vh = window.innerHeight || 800;
     const anchorY = (currentTopPercent / 100) * vh;
     const estHeight = Math.min(520, Math.round(vh * 0.82), Math.max(drawer.offsetHeight || 0, 260));
@@ -95,6 +101,7 @@
 
   function applySettings(settings) {
     if (!settings) return;
+    isSettingsLoaded = true;
     hoverOpenEnabled = settings.hoverOpen !== false;
     currentTopPercent = Number.isFinite(settings.topPercent) ? settings.topPercent : 42;
     isHostHidden = store.isHostHidden(settings, currentHostname);
@@ -106,21 +113,29 @@
   }
 
   function setOpen(nextOpen) {
+    if (nextOpen && !isHostVisible()) return;
     isOpen = nextOpen;
     if (isOpen) {
+      ensurePanelMounted();
       positionDrawer();
     }
     wrap.classList.toggle('is-open', isOpen);
   }
 
   function scheduleOpen() {
-    if (isDragging) return;
+    if (isDragging || !isHostVisible()) return;
     if (closeTimer) {
       clearTimeout(closeTimer);
       closeTimer = null;
     }
     if (isOpen) return;
+    ensurePanelMounted();
+    if (openTimer) {
+      clearTimeout(openTimer);
+      openTimer = null;
+    }
     openTimer = setTimeout(() => {
+      openTimer = null;
       setOpen(true);
     }, 100);
   }
@@ -214,6 +229,40 @@
   document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
   let panelApi = null;
+  let unsubscribeSettings = null;
+
+  function ensurePanelMounted() {
+    if (panelApi) return panelApi;
+    if (unsubscribeSettings) {
+      unsubscribeSettings();
+      unsubscribeSettings = null;
+    }
+    panelApi = mountPanel(drawer, {
+      mode: 'dock',
+      currentHostname,
+      onLockChange(locked) {
+        isLocked = locked;
+        if (locked && closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = null;
+        }
+      },
+      onSettingsChange(settings) {
+        applySettings(settings);
+      },
+      onReady() {
+        if (isOpen) {
+          positionDrawer();
+        }
+      },
+      onLaunched() {
+        if (!isLocked) {
+          setTimeout(() => setOpen(false), 450);
+        }
+      }
+    });
+    return panelApi;
+  }
 
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || !isOpen) return;
@@ -237,28 +286,26 @@
     }
   });
 
-  window.addEventListener('resize', positionDrawer);
-
-  panelApi = mountPanel(drawer, {
-    mode: 'dock',
-    currentHostname,
-    onLockChange(locked) {
-      isLocked = locked;
-      if (locked && closeTimer) {
-        clearTimeout(closeTimer);
-        closeTimer = null;
-      }
-    },
-    onSettingsChange(settings) {
-      applySettings(settings);
-    },
-    onLaunched() {
-      if (!isLocked) {
-        setTimeout(() => setOpen(false), 450);
-      }
-    }
+  window.addEventListener('resize', () => {
+    if (!isOpen || !isHostVisible()) return;
+    positionDrawer();
   });
 
   updateVisibility();
   (document.documentElement || document.body).appendChild(host);
+
+  unsubscribeSettings = store.onSettingsChange((settings) => {
+    applySettings(settings);
+  });
+
+  store
+    .loadSettings()
+    .then((settings) => {
+      applySettings(settings);
+    })
+    .catch(() => {
+      if (!isSettingsLoaded) {
+        applySettings(store.DEFAULT_SETTINGS);
+      }
+    });
 })(typeof globalThis !== 'undefined' ? globalThis : window);

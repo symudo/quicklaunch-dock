@@ -183,6 +183,11 @@
     return { items, settings };
   }
 
+  async function loadSettings() {
+    const data = await storageGet([STORAGE_KEY_SETTINGS]);
+    return normalizeSettings(data[STORAGE_KEY_SETTINGS]);
+  }
+
   let writeQueue = Promise.resolve();
 
   function enqueueWrite(task) {
@@ -203,7 +208,7 @@
 
   function saveSettings(partial) {
     return enqueueWrite(async () => {
-      const current = (await loadAll()).settings;
+      const current = await loadSettings();
       const next = normalizeSettings(Object.assign({}, current, partial));
       await storageSet({ [STORAGE_KEY_SETTINGS]: next });
       return next;
@@ -296,7 +301,7 @@
   function toggleHiddenHost(hostname, forceHidden) {
     return enqueueWrite(async () => {
       const clean = normalizeHost(hostname);
-      const current = (await loadAll()).settings;
+      const current = await loadSettings();
       if (!clean) return current;
       const set = new Set(current.hiddenHosts || []);
       const shouldHide = typeof forceHidden === 'boolean' ? forceHidden : !set.has(clean);
@@ -412,6 +417,22 @@
     };
   }
 
+  function onSettingsChange(callback) {
+    if (!global.chrome || !global.chrome.storage || !global.chrome.storage.onChanged) {
+      return () => {};
+    }
+    const listener = (changes, areaName) => {
+      if (areaName !== 'local') return;
+      if (changes[STORAGE_KEY_SETTINGS]) {
+        loadSettings().then(callback).catch(() => {});
+      }
+    };
+    global.chrome.storage.onChanged.addListener(listener);
+    return () => {
+      global.chrome.storage.onChanged.removeListener(listener);
+    };
+  }
+
   function openLink(item) {
     return new Promise((resolve, reject) => {
       try {
@@ -454,6 +475,7 @@
     normalizeSettings,
     isHostHidden,
     loadAll,
+    loadSettings,
     saveItems,
     saveSettings,
     toggleHiddenHost,
@@ -471,6 +493,7 @@
     parseImportPayload,
     importFromJson,
     onChange,
+    onSettingsChange,
     openLink
   };
 
