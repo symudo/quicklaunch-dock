@@ -512,3 +512,425 @@ test('scripts/build.mjs 双端构建产物完整且 ZIP 标准可读', () => {
   assert.deepEqual(builtFfManifest.background.scripts, ['background.js']);
   assert.equal(builtFfManifest.background.service_worker, undefined);
 });
+
+test('shared/styles.js：包含无障碍 focus-visible、抽屉 visibility、scroll-padding-bottom 与激活高亮样式', () => {
+  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  assert.match(PANEL_CSS, /\.ql-dock-drawer\s*\{[^}]*visibility:\s*hidden/s);
+  assert.match(PANEL_CSS, /\.ql-dock-wrap\.is-open\s+\.ql-dock-drawer\s*\{[^}]*visibility:\s*visible/s);
+  assert.match(PANEL_CSS, /\.ql-body\s*\{[^}]*scroll-padding-bottom:\s*\d+px/s);
+  assert.match(PANEL_CSS, /\.ql-card:focus-within\s+\.ql-card-edit/);
+  assert.match(PANEL_CSS, /\.ql-handle-hit:focus-visible/);
+  assert.match(PANEL_CSS, /\.ql-card-launch:focus-visible/);
+  assert.match(PANEL_CSS, /\.ql-row-launch:focus-visible/);
+  assert.match(PANEL_CSS, /\.ql-icon-btn:focus-visible/);
+  assert.match(PANEL_CSS, /\.ql-card\.is-active/);
+  assert.match(PANEL_CSS, /\.ql-row\.is-active/);
+});
+
+function createMiniDom() {
+  let activeElement = null;
+
+  class ClassList {
+    constructor(el) {
+      this.el = el;
+      this.set = new Set();
+    }
+    _syncFromClassName(str) {
+      this.set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+    _syncToClassName() {
+      this.el._className = Array.from(this.set).join(' ');
+    }
+    add(...cls) {
+      cls.forEach((c) => this.set.add(c));
+      this._syncToClassName();
+    }
+    remove(...cls) {
+      cls.forEach((c) => this.set.delete(c));
+      this._syncToClassName();
+    }
+    toggle(c, force) {
+      const next = force === undefined ? !this.set.has(c) : Boolean(force);
+      if (next) this.set.add(c);
+      else this.set.delete(c);
+      this._syncToClassName();
+      return next;
+    }
+    contains(c) {
+      return this.set.has(c);
+    }
+  }
+
+  class MiniElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.style = {};
+      this._className = '';
+      this.classList = new ClassList(this);
+      this.value = '';
+      this.type = '';
+      this.title = '';
+      this.id = '';
+      this.inert = false;
+      this.disabled = false;
+      this.scrolledIntoView = 0;
+      this.shadowRoot = null;
+    }
+    get className() {
+      return this._className;
+    }
+    set className(v) {
+      this._className = String(v || '');
+      this.classList._syncFromClassName(this._className);
+    }
+    get textContent() {
+      if (this._text !== undefined) return this._text;
+      return this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = String(v ?? '');
+      this.children = [];
+    }
+    appendChild(child) {
+      if (child.tagName === '#FRAGMENT') {
+        for (const c of child.children) {
+          c.parentNode = this;
+          this.children.push(c);
+        }
+        child.children = [];
+        return child;
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === 'id') this.id = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+    dispatchEvent(event) {
+      event.target = event.target || this;
+      event.preventDefault = event.preventDefault || (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation || (() => { event.propagationStopped = true; });
+      const list = this.listeners.get(event.type) || [];
+      for (const fn of [...list]) fn(event);
+      if (event.bubbles && !event.propagationStopped && this.parentNode) {
+        this.parentNode.dispatchEvent(event);
+      }
+      return !event.defaultPrevented;
+    }
+    click(detail = 1) {
+      this.dispatchEvent({ type: 'click', detail, bubbles: true });
+    }
+    focus() {
+      activeElement = this;
+      this.dispatchEvent({ type: 'focus', bubbles: false });
+      this.dispatchEvent({ type: 'focusin', bubbles: true });
+    }
+    blur() {
+      if (activeElement === this) activeElement = null;
+      this.dispatchEvent({ type: 'blur', bubbles: false });
+      this.dispatchEvent({ type: 'focusout', bubbles: true, relatedTarget: null });
+    }
+    scrollIntoView() {
+      this.scrolledIntoView += 1;
+    }
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some((c) => c.contains(node));
+    }
+    attachShadow() {
+      this.shadowRoot = new MiniElement('#shadow-root');
+      return this.shadowRoot;
+    }
+    _matches(sel) {
+      return sel.split(',').some((part) => {
+        const s = part.trim();
+        if (!s) return false;
+        if (s.startsWith('.')) {
+          const classes = s.split('.').filter(Boolean);
+          return classes.every((c) => this.classList.contains(c));
+        }
+        if (s === 'input') return this.tagName === 'INPUT';
+        if (s === 'button') return this.tagName === 'BUTTON';
+        if (s.startsWith('button')) return this.tagName === 'BUTTON' && !this.disabled;
+        if (s.startsWith('input')) return this.tagName === 'INPUT' && !this.classList.contains('ql-hidden');
+        return false;
+      });
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (c._matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const rootEl = new MiniElement('html');
+
+  const doc = {
+    documentElement: rootEl,
+    body: rootEl,
+    fullscreenElement: null,
+    createElement: (tag) => new MiniElement(tag),
+    createDocumentFragment: () => new MiniElement('#fragment'),
+    getElementById: (id) => rootEl.children.find((c) => c.id === id) || null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent(event) {
+      event.preventDefault = event.preventDefault || (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation || (() => { event.propagationStopped = true; });
+      for (const fn of [...(docListeners.get(event.type) || [])]) fn(event);
+    }
+  };
+
+  const win = {
+    innerHeight: 800,
+    location: { hostname: 'example.com' },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+  };
+
+  return {
+    doc,
+    win,
+    MiniElement,
+    getActiveElement: () => activeElement
+  };
+}
+
+test('panel.js：语义化原生按钮、无嵌套交互控件、ARIA 属性与搜索方向键选择（网格与列表）', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  // 加载 background.js 以处理 store.openLink
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), {
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  });
+
+  // 预置 4 个快捷项用于测试 3 列网格与列表方向键导航
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'VS Code', url: 'https://code.visualstudio.com', iconType: 'auto' },
+    { name: 'Obsidian', url: 'https://obsidian.md', iconType: 'auto' },
+    { name: 'Steam', url: 'https://store.steampowered.com', iconType: 'auto' },
+    { name: 'GitHub', url: 'https://github.com', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. 网格视图：每张卡片为非交互 div，内部为两个兄弟 <button>（launch 与 edit），无嵌套按钮
+  const cards = container.querySelectorAll('.ql-card');
+  assert.equal(cards.length, 4);
+  assert.equal(cards[0].classList.contains('is-active'), true);
+  for (const card of cards) {
+    assert.equal(card.tagName, 'DIV');
+    const launchBtn = card.querySelector('.ql-card-launch');
+    const editBtn = card.querySelector('.ql-card-edit');
+    assert.equal(launchBtn.tagName, 'BUTTON');
+    assert.equal(launchBtn.type, 'button');
+    assert.equal(editBtn.tagName, 'BUTTON');
+    assert.equal(editBtn.type, 'button');
+    assert.equal(launchBtn.contains(editBtn), false, '编辑按钮不得嵌套在启动按钮内');
+    assert.ok(editBtn.getAttribute('aria-label')?.startsWith('编辑 '), '编辑按钮缺少包含标题的 aria-label');
+  }
+
+  // 2. 头部图标按钮具有 aria-label，Toast 具有 role="status" 与 aria-live="polite"
+  const iconBtns = container.querySelectorAll('.ql-icon-btn');
+  assert.ok(iconBtns.length >= 3);
+  for (const btn of iconBtns) {
+    assert.ok(btn.getAttribute('aria-label'), '头部图标按钮缺少 aria-label');
+  }
+  const toast = container.querySelector('.ql-toast');
+  assert.equal(toast.getAttribute('role'), 'status');
+  assert.equal(toast.getAttribute('aria-live'), 'polite');
+
+  // 3. 网格视图方向键导航：ArrowRight -> index 1, ArrowDown -> index 3 (4项网格第二行末项), Enter 启动 GitHub
+  const searchInput = container.querySelector('.ql-input');
+  assert.equal(searchInput.getAttribute('aria-label'), '搜索快捷方式');
+  searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowRight', bubbles: true });
+  assert.equal(cards[1].classList.contains('is-active'), true);
+  assert.equal(cards[0].classList.contains('is-active'), false);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true });
+  assert.equal(cards[3].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].url, 'https://github.com');
+
+  // 4. 切换为列表视图并测试 ArrowDown / ArrowUp / Enter 启动非首项
+  await ctx.QLDock.store.saveSettings({ layout: 'list' });
+  await new Promise((r) => setTimeout(r, 30));
+  const rows = container.querySelectorAll('.ql-row');
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    const launchBtn = row.querySelector('.ql-row-launch');
+    const editBtn = row.querySelector('.ql-row-edit');
+    assert.equal(launchBtn.tagName, 'BUTTON');
+    assert.equal(editBtn.tagName, 'BUTTON');
+    assert.equal(launchBtn.contains(editBtn), false);
+    assert.ok(editBtn.getAttribute('aria-label')?.startsWith('编辑 '));
+  }
+
+  const listSearch = container.querySelector('.ql-input');
+  listSearch.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true });
+  listSearch.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true });
+  assert.equal(rows[2].classList.contains('is-active'), true);
+  listSearch.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[1].url, 'https://store.steampowered.com');
+
+  api.destroy();
+});
+
+test('dock.js：原生 button 拉手、关闭态 drawer inert、键盘展开聚焦与 Escape 恢复焦点', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win, getActiveElement } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+  await ctx.QLDock.store.addItem({ name: 'VS Code', url: 'vscode://', iconType: 'auto' });
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'content/dock.js'), 'utf8'), ctx, { filename: 'content/dock.js' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const host = doc.getElementById('qldock-extension-host');
+  assert.ok(host && host.shadowRoot);
+  const handle = host.shadowRoot.querySelector('.ql-handle-hit');
+  const drawer = host.shadowRoot.querySelector('.ql-dock-drawer');
+  const wrap = host.shadowRoot.querySelector('.ql-dock-wrap');
+
+  // 初始状态：handle 为 button，drawer 为 inert 且 aria-expanded="false"
+  assert.equal(handle.tagName, 'BUTTON');
+  assert.equal(handle.type, 'button');
+  assert.equal(handle.getAttribute('aria-expanded'), 'false');
+  assert.equal(handle.getAttribute('aria-controls'), 'ql-dock-drawer');
+  assert.ok(handle.getAttribute('aria-label'));
+  assert.equal(drawer.id, 'ql-dock-drawer');
+  assert.equal(drawer.inert, true);
+
+  // ArrowUp / ArrowDown 调整拉手位置
+  handle.dispatchEvent({ type: 'keydown', key: 'ArrowDown', bubbles: true });
+  assert.equal(handle.style.top, '46%');
+  handle.dispatchEvent({ type: 'keydown', key: 'ArrowUp', bubbles: true });
+  assert.equal(handle.style.top, '42%');
+
+  // 键盘激活（detail=0）展开抽屉、移除 inert、更新 aria-expanded 并移动焦点到面板内搜索框
+  handle.click(0);
+  assert.equal(wrap.classList.contains('is-open'), true);
+  assert.equal(drawer.inert, false);
+  assert.equal(handle.getAttribute('aria-expanded'), 'true');
+  const searchInput = drawer.querySelector('.ql-input');
+  assert.equal(getActiveElement(), searchInput);
+
+  // 按 Escape 关闭未锁定抽屉，恢复 inert、aria-expanded="false" 并将焦点还原到拉手按钮
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+  assert.equal(wrap.classList.contains('is-open'), false);
+  assert.equal(drawer.inert, true);
+  assert.equal(handle.getAttribute('aria-expanded'), 'false');
+  assert.equal(getActiveElement(), handle);
+});
