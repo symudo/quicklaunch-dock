@@ -68,6 +68,219 @@
     return avatar;
   }
 
+  const SEARCH_TIER_EXACT = 5000;
+  const SEARCH_TIER_PREFIX = 4000;
+  const SEARCH_TIER_BOUNDARY = 3000;
+  const SEARCH_TIER_SUBSTRING = 2000;
+  const SEARCH_TIER_SUBSEQUENCE = 1000;
+  const SEARCH_URL_PENALTY = 500;
+  const SEARCH_SEPARATOR_RE = /[\s\-_./\\:;,()[\]{}+&@#?=|~"'`!<>^*%$\u3000\u00b7\u2014\uff1a\uff08\uff09\u3010\u3011\u3001\uff0c\u3002]/;
+
+  function isAsciiUpper(ch) {
+    return ch >= 'A' && ch <= 'Z';
+  }
+
+  function isAsciiLower(ch) {
+    return ch >= 'a' && ch <= 'z';
+  }
+
+  function isAsciiDigit(ch) {
+    return ch >= '0' && ch <= '9';
+  }
+
+  function isAsciiLetter(ch) {
+    return isAsciiUpper(ch) || isAsciiLower(ch);
+  }
+
+  function isSearchSeparator(ch) {
+    return !ch || SEARCH_SEPARATOR_RE.test(ch);
+  }
+
+  function computeWordBoundaries(text) {
+    const len = text.length;
+    const boundaries = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const ch = text[i];
+      if (isSearchSeparator(ch)) {
+        boundaries[i] = false;
+        continue;
+      }
+      if (i === 0) {
+        boundaries[i] = true;
+        continue;
+      }
+      const prev = text[i - 1];
+      const next = i + 1 < len ? text[i + 1] : '';
+      if (isSearchSeparator(prev)) {
+        boundaries[i] = true;
+      } else if (isAsciiLower(prev) && isAsciiUpper(ch)) {
+        boundaries[i] = true;
+      } else if (isAsciiUpper(prev) && isAsciiUpper(ch) && isAsciiLower(next)) {
+        boundaries[i] = true;
+      } else if (!isAsciiDigit(prev) && isAsciiDigit(ch)) {
+        boundaries[i] = true;
+      } else if (isAsciiDigit(prev) && isAsciiLetter(ch)) {
+        boundaries[i] = true;
+      } else if (prev.charCodeAt(0) > 127 && (isAsciiLetter(ch) || isAsciiDigit(ch))) {
+        boundaries[i] = true;
+      } else {
+        boundaries[i] = false;
+      }
+    }
+    return boundaries;
+  }
+
+  function findBestSubsequence(lowerText, compactQuery, boundaries, requireBoundary) {
+    const m = compactQuery.length;
+    const n = lowerText.length;
+    if (m === 0 || m > n) return null;
+
+    let prevBest = new Array(n).fill(-1);
+    const firstCh = compactQuery[0];
+    for (let i = 0; i < n; i++) {
+      if (lowerText[i] === firstCh && (!requireBoundary || boundaries[i])) {
+        prevBest[i] = i;
+      }
+    }
+
+    for (let k = 1; k < m; k++) {
+      const ch = compactQuery[k];
+      const curBest = new Array(n).fill(-1);
+      let prefixBest = -1;
+      for (let i = 0; i < n; i++) {
+        if (lowerText[i] === ch) {
+          if (requireBoundary) {
+            let bestStart = -1;
+            if (i > 0 && prevBest[i - 1] !== -1) {
+              bestStart = prevBest[i - 1];
+            }
+            if (boundaries[i] && prefixBest !== -1 && prefixBest > bestStart) {
+              bestStart = prefixBest;
+            }
+            curBest[i] = bestStart;
+          } else if (prefixBest !== -1) {
+            curBest[i] = prefixBest;
+          }
+        }
+        if (prevBest[i] > prefixBest) {
+          prefixBest = prevBest[i];
+        }
+      }
+      prevBest = curBest;
+    }
+
+    let bestSpan = Infinity;
+    let bestStart = Infinity;
+    for (let i = 0; i < n; i++) {
+      const start = prevBest[i];
+      if (start !== -1) {
+        const span = i - start + 1;
+        if (span < bestSpan || (span === bestSpan && start < bestStart)) {
+          bestSpan = span;
+          bestStart = start;
+        }
+      }
+    }
+
+    return bestSpan === Infinity ? null : { start: bestStart, span: bestSpan };
+  }
+
+  function computeWithinTierScore(queryLen, span, start, targetLen) {
+    const compactness = queryLen / Math.max(span, queryLen);
+    const offsetScore = 1 / (1 + start * 0.25);
+    const coverage = queryLen / Math.max(targetLen, queryLen);
+    return compactness * 200 + offsetScore * 120 + coverage * 80;
+  }
+
+  function scoreSearchField(rawText, normalizedQuery, compactQuery) {
+    if (typeof rawText !== 'string') return 0;
+    const trimmedText = rawText.trim();
+    if (!trimmedText) return 0;
+
+    const normalizedText = trimmedText.replace(/\s+/g, ' ').toLowerCase();
+    const targetLen = normalizedText.length;
+
+    if (normalizedText === normalizedQuery) {
+      return SEARCH_TIER_EXACT + computeWithinTierScore(normalizedQuery.length, targetLen, 0, targetLen);
+    }
+
+    if (normalizedText.startsWith(normalizedQuery)) {
+      return (
+        SEARCH_TIER_PREFIX +
+        computeWithinTierScore(normalizedQuery.length, normalizedQuery.length, 0, targetLen)
+      );
+    }
+
+    const lowerText = trimmedText.toLowerCase();
+    const boundaries = computeWordBoundaries(trimmedText);
+    const boundaryMatch = findBestSubsequence(lowerText, compactQuery, boundaries, true);
+    if (boundaryMatch) {
+      return (
+        SEARCH_TIER_BOUNDARY +
+        computeWithinTierScore(compactQuery.length, boundaryMatch.span, boundaryMatch.start, trimmedText.length)
+      );
+    }
+
+    const subIdx = normalizedText.indexOf(normalizedQuery);
+    if (subIdx !== -1) {
+      return (
+        SEARCH_TIER_SUBSTRING +
+        computeWithinTierScore(normalizedQuery.length, normalizedQuery.length, subIdx, targetLen)
+      );
+    }
+
+    const subseqMatch = findBestSubsequence(lowerText, compactQuery, boundaries, false);
+    if (subseqMatch) {
+      return (
+        SEARCH_TIER_SUBSEQUENCE +
+        computeWithinTierScore(compactQuery.length, subseqMatch.span, subseqMatch.start, trimmedText.length)
+      );
+    }
+
+    return 0;
+  }
+
+  function scoreShortcutItem(item, query) {
+    if (!item || typeof query !== 'string') return 0;
+    const trimmed = query.trim();
+    if (!trimmed) return 0;
+    const normalizedQuery = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const compactQuery = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (!compactQuery) return 0;
+
+    const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
+    const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+    const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+
+    return nameScore >= urlScore ? nameScore : urlScore;
+  }
+
+  function filterAndRankItems(items, query) {
+    if (!Array.isArray(items)) return [];
+    const trimmed = typeof query === 'string' ? query.trim() : '';
+    if (!trimmed) return items;
+
+    const normalizedQuery = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const compactQuery = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (!compactQuery) return items;
+
+    const scored = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
+      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+      const score = nameScore >= urlScore ? nameScore : urlScore;
+      if (score > 0) {
+        scored.push({ item, score, index: i });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.index - b.index);
+    return scored.map((entry) => entry.item);
+  }
+
   function mountPanel(container, options) {
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
@@ -481,11 +694,7 @@
     }
 
     function getFilteredItems() {
-      const kw = state.search.trim().toLowerCase();
-      if (!kw) return state.items;
-      return state.items.filter(
-        (x) => x.name.toLowerCase().includes(kw) || x.url.toLowerCase().includes(kw)
-      );
+      return filterAndRankItems(state.items, state.search);
     }
 
     function clearStaleSearch() {
@@ -1683,8 +1892,10 @@
 
   global.QLDock = global.QLDock || {};
   global.QLDock.mountPanel = mountPanel;
+  global.QLDock.scoreShortcutItem = scoreShortcutItem;
+  global.QLDock.filterAndRankItems = filterAndRankItems;
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { mountPanel };
+    module.exports = { mountPanel, scoreShortcutItem, filterAndRankItems };
   }
 })(globalThis);

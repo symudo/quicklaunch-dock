@@ -2272,3 +2272,225 @@ test('dock.js：原生 button 拉手、关闭态 drawer inert、键盘展开聚�
   assert.equal(handle.getAttribute('aria-expanded'), 'false');
   assert.equal(getActiveElement(), handle);
 });
+
+test('panel.js：零依赖模糊搜索评分、五级相关性排序、词边界/首字母、名称优先、存储顺序兜底与 CJK 支持', () => {
+  const panelMod = { exports: {} };
+  const ctx = {
+    module: panelMod,
+    exports: panelMod.exports,
+    Array,
+    Object,
+    Number,
+    Math,
+    RegExp,
+    String
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8'), ctx, { filename: 'shared/panel.js' });
+
+  const { scoreShortcutItem, filterAndRankItems } = panelMod.exports;
+  assert.equal(typeof scoreShortcutItem, 'function');
+  assert.equal(typeof filterAndRankItems, 'function');
+  assert.equal(ctx.QLDock.scoreShortcutItem, scoreShortcutItem);
+  assert.equal(ctx.QLDock.filterAndRankItems, filterAndRankItems);
+
+  const namesOf = (list) => Array.from(list, (x) => x.name);
+
+  // 1. 五级排序：精确 > 前缀 > 词边界/首字母 > 连续子串 > 模糊子序列
+  const tierItems = [
+    { name: 'Version control', url: 'https://example.com/1' }, // fuzzy subsequence (v..s..c)
+    { name: 'avscb', url: 'https://example.com/2' }, // contiguous substring (vsc)
+    { name: 'Visual Studio Code', url: 'https://example.com/3' }, // acronym (V S C)
+    { name: 'VSCode', url: 'https://example.com/4' }, // prefix (vsc...)
+    { name: 'VSC', url: 'https://example.com/5' } // exact
+  ];
+  const rankedTiers = filterAndRankItems(tierItems, 'vsc');
+  assert.deepEqual(
+    namesOf(rankedTiers),
+    ['VSC', 'VSCode', 'Visual Studio Code', 'avscb', 'Version control']
+  );
+
+  // 2. 词边界检测：空格、标点、camelCase 与数字组起始
+  const boundaryItems = [
+    { name: 'GitHub', url: 'https://example.com/gh' }, // camelCase: G + H
+    { name: 'api-gateway_v2', url: 'https://example.com/api' }, // punctuation + digit group: a g v 2
+    { name: 'Visual Studio 2019', url: 'https://example.com/vs2019' }, // spaces + digit group: V S 2019
+    { name: 'Obsidian', url: 'https://example.com/obs' }
+  ];
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'gh')), ['GitHub']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'agv2')), ['api-gateway_v2']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'vs2019')), ['Visual Studio 2019']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'vs19')), ['Visual Studio 2019']);
+  // 忽略多余空格匹配首字母或多词查询
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, '  v   s   2019  ')), ['Visual Studio 2019']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'g   h')), ['GitHub']);
+
+  // 3. 同级内优先更紧凑的跨度与更靠前的起始偏移
+  const compactItems = [
+    { name: 'Super Extra Long Cloud', url: 'https://example.com/1' }, // start=0, span=18
+    { name: 'Steam Cloud', url: 'https://example.com/2' } // start=0, span=7
+  ];
+  assert.deepEqual(
+    namesOf(filterAndRankItems(compactItems, 'sc')),
+    ['Steam Cloud', 'Super Extra Long Cloud']
+  );
+
+  const offsetItems = [
+    { name: 'My Favorite Code', url: 'https://example.com/1' }, // start=12, span=4
+    { name: 'VS Code', url: 'https://example.com/2' } // start=3, span=4
+  ];
+  assert.deepEqual(
+    namesOf(filterAndRankItems(offsetItems, 'code')),
+    ['VS Code', 'My Favorite Code']
+  );
+
+  // 4. 名称匹配权重高于仅 URL 匹配
+  const nameVsUrlItems = [
+    { name: 'Editor', url: 'https://code.visualstudio.com' }, // URL word-boundary match
+    { name: 'VS Code', url: 'https://editor.local' } // Name word-boundary match
+  ];
+  const rankedNameOverUrl = filterAndRankItems(nameVsUrlItems, 'code');
+  assert.deepEqual(namesOf(rankedNameOverUrl), ['VS Code', 'Editor']);
+  assert.ok(
+    scoreShortcutItem(nameVsUrlItems[1], 'code') > scoreShortcutItem(nameVsUrlItems[0], 'code')
+  );
+
+  // 5. 同分项保持原始存储顺序作为最终兜底
+  const tieItems = [
+    { name: 'Alpha', url: 'https://one.example.com' },
+    { name: 'Amber', url: 'https://two.example.com' },
+    { name: 'Atlas', url: 'https://three.example.com' }
+  ];
+  assert.deepEqual(namesOf(filterAndRankItems(tieItems, 'a')), ['Alpha', 'Amber', 'Atlas']);
+
+  // 6. 空查询与纯空白查询直接原样返回 state.items，保持存储顺序
+  assert.equal(filterAndRankItems(tieItems, ''), tieItems);
+  assert.equal(filterAndRankItems(tieItems, '   \t\n  '), tieItems);
+
+  // 7. 缺失或空的 name / url 字段不会抛出异常
+  const malformedItems = [
+    null,
+    {},
+    { name: '', url: '' },
+    { name: null, url: 'https://github.com' },
+    { name: 'GitHub', url: undefined }
+  ];
+  const rankedMalformed = filterAndRankItems(malformedItems, 'gh');
+  assert.deepEqual(
+    Array.from(rankedMalformed, (x) => x.name || x.url),
+    ['GitHub', 'https://github.com']
+  );
+  assert.equal(scoreShortcutItem(null, 'gh'), 0);
+  assert.equal(scoreShortcutItem({ name: undefined, url: null }, 'gh'), 0);
+
+  // 8. CJK / Unicode 文本支持精确、前缀、连续子串与模糊子序列匹配
+  const cjkItems = [
+    { name: '我的微信工具', url: 'https://example.com/1' },
+    { name: '企业微信', url: 'https://work.weixin.qq.com' },
+    { name: '微信网页版', url: 'https://wx.qq.com' },
+    { name: '微信', url: 'https://weixin.qq.com' }
+  ];
+  assert.deepEqual(
+    namesOf(filterAndRankItems(cjkItems, '微信')),
+    ['微信', '微信网页版', '企业微信', '我的微信工具']
+  );
+  assert.deepEqual(namesOf(filterAndRankItems(cjkItems, '微版')), ['微信网页版']);
+});
+
+test('panel.js：mountPanel 模糊搜索排序并通过回车直接启动最佳匹配项', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const bgCtx = {
+    chrome: mockChrome,
+    QLDock: ctx.QLDock,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), bgCtx);
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'Version control', url: 'https://vcs.example.com', iconType: 'auto' },
+    { name: 'Obsidian', url: 'https://obsidian.md', iconType: 'auto' },
+    { name: 'Visual Studio Code', url: 'https://code.visualstudio.com', iconType: 'auto' },
+    { name: '微信网页版', url: 'https://wx.qq.com', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const searchInput = container.querySelector('.ql-input');
+  assert.ok(searchInput);
+
+  // 1. 输入首字母缩写 "vsc"：Visual Studio Code 排在 Version control 之前，按 Enter 启动最佳匹配
+  searchInput.value = 'vsc';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  const vscCards = container.querySelectorAll('.ql-card');
+  assert.equal(vscCards.length, 2);
+  assert.equal(vscCards[0].querySelector('.ql-card-name').textContent, 'Visual Studio Code');
+  assert.equal(vscCards[0].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].url, 'https://code.visualstudio.com');
+
+  // 2. 输入子序列 "obn" 命中 Obsidian 并按 Enter 启动
+  searchInput.value = 'obn';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  const obnCards = container.querySelectorAll('.ql-card');
+  assert.equal(obnCards.length, 1);
+  assert.equal(obnCards[0].querySelector('.ql-card-name').textContent, 'Obsidian');
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[1].url, 'https://obsidian.md');
+
+  // 3. 输入 CJK 子序列 "微版" 命中 微信网页版 并按 Enter 启动
+  searchInput.value = '微版';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  const cjkCards = container.querySelectorAll('.ql-card');
+  assert.equal(cjkCards.length, 1);
+  assert.equal(cjkCards[0].querySelector('.ql-card-name').textContent, '微信网页版');
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 3);
+  assert.equal(createdTabs[2].url, 'https://wx.qq.com');
+
+  api.destroy();
+});
+
