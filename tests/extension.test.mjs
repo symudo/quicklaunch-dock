@@ -500,7 +500,7 @@ test('background.js closeLauncherTab：仅在中转页处于焦点时激活 open
   assert.deepEqual(removedTabs, [210, 211, 212]);
 });
 
-function runLauncherEnv({ search, knownSchemes = {} }) {
+function runLauncherEnv({ search, knownSchemes = {}, silentSendMessage = false }) {
   const { mockChrome, storageData } = createMockChrome();
   if (Object.keys(knownSchemes).length > 0) {
     storageData.qldock_known_schemes_v1 = { ...knownSchemes };
@@ -508,9 +508,14 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
   globalThis.chrome = mockChrome;
 
   const sentMessages = [];
+  const pendingCallbacks = [];
   const origSendMessage = mockChrome.runtime.sendMessage.bind(mockChrome.runtime);
   mockChrome.runtime.sendMessage = (msg, cb) => {
     sentMessages.push({ ...msg });
+    if (silentSendMessage) {
+      if (cb) pendingCallbacks.push(cb);
+      return;
+    }
     origSendMessage(msg, cb);
   };
 
@@ -592,12 +597,14 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
   };
 
   let windowClosed = false;
+  let windowCloseCount = 0;
   const windowObj = {
     location: { search, href: '' },
     chrome: mockChrome,
     QLDock: { protocol, store },
     close() {
       windowClosed = true;
+      windowCloseCount += 1;
     }
   };
 
@@ -617,8 +624,10 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
     windowObj,
     storageData,
     sentMessages,
+    pendingCallbacks,
     advanceTime,
-    isWindowClosed: () => windowClosed
+    isWindowClosed: () => windowClosed,
+    getWindowCloseCount: () => windowCloseCount
   };
 }
 
@@ -2271,4 +2280,290 @@ test('dock.js：原生 button 拉手、关闭态 drawer inert、键盘展开聚�
   assert.equal(drawer.inert, true);
   assert.equal(handle.getAttribute('aria-expanded'), 'false');
   assert.equal(getActiveElement(), handle);
+});
+
+test('background.js createTab：openerTabId 失效时自动去掉 openerTabId 重试', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const createCalls = [];
+  const origCreate = mockChrome.tabs.create.bind(mockChrome.tabs);
+  mockChrome.tabs.create = (opts, cb) => {
+    createCalls.push({ ...opts });
+    if (opts.openerTabId !== undefined) {
+      mockChrome.runtime.lastError = { message: `No tab with id: ${opts.openerTabId}` };
+      if (cb) cb(undefined);
+      return;
+    }
+    mockChrome.runtime.lastError = null;
+    origCreate(opts, cb);
+  };
+
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        const scriptCode = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+        vm.runInContext(scriptCode, bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+
+  const resp = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'GitHub', url: 'https://github.com' },
+      resolve,
+      { tab: { id: 999 } }
+    );
+  });
+
+  assert.deepEqual({ ...resp }, { ok: true, kind: 'web' });
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[0].openerTabId, 999);
+  assert.equal(createCalls[0].url, 'https://github.com');
+  assert.equal(Object.prototype.hasOwnProperty.call(createCalls[1], 'openerTabId'), false);
+  assert.equal(createCalls[1].url, 'https://github.com');
+  assert.equal(createdTabs.length, 1);
+  assert.equal(mockChrome.runtime.lastError, null);
+});
+
+test('launcher/launch.js closeAndReturn：sendMessage 无响应时 300ms 兜底关闭且不重复调用 window.close', async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    const env = runLauncherEnv({
+      search: '?url=' + encodeURIComponent('vscode://') + '&name=VSCode&openerTabId=100',
+      silentSendMessage: true
+    });
+
+    await env.elements.closeBtn.trigger('click');
+    assert.deepEqual(env.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+    assert.equal(env.pendingCallbacks.length, 1);
+
+    await env.advanceTime(299);
+    assert.equal(env.isWindowClosed(), false);
+    assert.equal(env.getWindowCloseCount(), 0);
+
+    await env.advanceTime(1);
+    assert.equal(env.isWindowClosed(), true);
+    assert.equal(env.getWindowCloseCount(), 1);
+
+    // 迟到的 sendMessage 回调不应再次触发 window.close()
+    env.pendingCallbacks[0]({ ok: true });
+    assert.equal(env.getWindowCloseCount(), 1);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test('panel.js dock 模式：直连自定义协议阻止冒泡、自动清空搜索、解除锁定并触发 onLaunched', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'VS Code', url: 'vscode://', iconType: 'auto' },
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  let containerClicks = 0;
+  container.addEventListener('click', () => {
+    containerClicks += 1;
+  });
+
+  const lockStates = [];
+  const launchedItems = [];
+  const api = ctx.QLDock.mountPanel(container, {
+    mode: 'dock',
+    onLockChange: (locked) => lockStates.push(locked),
+    onLaunched: (item) => launchedItems.push(item)
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const searchInput = container.querySelector('.ql-input');
+  searchInput.focus();
+  searchInput.value = 'VS';
+  searchInput.dispatchEvent({ type: 'input', bubbles: true });
+
+  assert.equal(lockStates[lockStates.length - 1], true);
+  assert.equal(container.querySelectorAll('.ql-card').length, 1);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(createdTabs.length, 0);
+  assert.equal(containerClicks, 0);
+  assert.equal(searchInput.value, '');
+  assert.equal(lockStates[lockStates.length - 1], false);
+  assert.equal(launchedItems.length, 1);
+  assert.equal(launchedItems[0].url, 'vscode://');
+  assert.equal(container.querySelectorAll('.ql-card').length, 2);
+
+  // 确认临时 <a> 已被 remove() 清理，无残留节点
+  const hasAnchor = (node) => node.tagName === 'A' || node.children.some(hasAnchor);
+  assert.equal(hasAnchor(container), false);
+
+  api.destroy();
+});
+
+test('panel.js 表单与搜索：iconDraft 切换隔离与删除后 clearStaleSearch 自动清空失效筛选', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'auto' },
+    { name: 'VS Code', url: 'vscode://', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. 打开新增表单，选择 Emoji 芯片后切到图片图标不应污染图片输入框，切回 Emoji 仍保留原值
+  const addBtn = container.querySelector('.ql-icon-btn.is-primary');
+  addBtn.click();
+
+  const segBtns = container.querySelectorAll('.ql-seg-btn');
+  const emojiTabBtn = segBtns.find((b) => b.textContent === 'Emoji');
+  const imageTabBtn = segBtns.find((b) => b.textContent === '图片图标');
+  assert.ok(emojiTabBtn && imageTabBtn);
+
+  emojiTabBtn.click();
+  const chip = container.querySelector('.ql-chip');
+  assert.ok(chip);
+  const chosenEmoji = chip.textContent;
+  chip.click();
+
+  const findEmojiInput = () =>
+    container.querySelectorAll('.ql-input').find((el) => el.placeholder && el.placeholder.includes('Emoji'));
+  assert.equal(findEmojiInput().value, chosenEmoji);
+
+  imageTabBtn.click();
+  const uploadRow = container.querySelector('.ql-upload-row');
+  assert.ok(uploadRow);
+  const imgInput = uploadRow.querySelector('input');
+  assert.equal(imgInput.value, '');
+
+  emojiTabBtn.click();
+  assert.equal(findEmojiInput().value, chosenEmoji);
+
+  // 返回列表页
+  const cancelBtn = container.querySelectorAll('.ql-btn').find((b) => b.textContent === '取消');
+  cancelBtn.click();
+
+  // 2. 筛选 Obsidian 并删除后，clearStaleSearch 自动清空搜索并显示剩余的 VS Code
+  const searchInput = container.querySelector('.ql-input');
+  searchInput.value = 'Obsidian';
+  searchInput.dispatchEvent({ type: 'input', bubbles: true });
+  const filteredCards = container.querySelectorAll('.ql-card');
+  assert.equal(filteredCards.length, 1);
+  assert.ok(filteredCards[0].textContent.includes('Obsidian'));
+
+  const editBtn = filteredCards[0].querySelector('.ql-card-edit');
+  editBtn.click();
+
+  const delBtn = container.querySelector('.ql-btn.is-danger');
+  assert.ok(delBtn);
+  delBtn.click();
+  assert.equal(delBtn.textContent, '确认删除');
+  delBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const nextSearchInput = container.querySelector('.ql-input');
+  assert.equal(nextSearchInput.value, '');
+  const remainingCards = container.querySelectorAll('.ql-card');
+  assert.equal(remainingCards.length, 1);
+  assert.ok(remainingCards[0].textContent.includes('VS Code'));
+
+  api.destroy();
+});
+
+test('store.js formatRuntimeError：QUOTA_BYTES 与 Extension context invalidated 映射为可读中文提示', async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    // 1. storage.local.set 触发 QUOTA_BYTES 错误
+    const { mockChrome: quotaChrome } = createMockChrome();
+    quotaChrome.storage.local.set = (_payload, cb) => {
+      quotaChrome.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
+      if (cb) cb();
+    };
+    globalThis.chrome = quotaChrome;
+
+    await assert.rejects(
+      () => store.saveSettings({ side: 'left' }),
+      /本地存储空间已满/
+    );
+    quotaChrome.runtime.lastError = null;
+
+    // 2. runtime.sendMessage 抛出 Extension context invalidated.
+    const { mockChrome: invalidatedChrome } = createMockChrome();
+    invalidatedChrome.runtime.sendMessage = () => {
+      throw new Error('Extension context invalidated.');
+    };
+    globalThis.chrome = invalidatedChrome;
+
+    await assert.rejects(
+      () => store.openLink({ name: 'GitHub', url: 'https://github.com' }),
+      /请刷新当前网页后再试/
+    );
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
 });
