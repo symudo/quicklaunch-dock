@@ -1207,20 +1207,18 @@
         true
       );
 
-      if (state.settings.launchMode === 'relay') {
-        const resetRow = el('div', 'ql-btn-wrap');
-        const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
-        resetBtn.type = 'button';
-        resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
-        resetBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            await store.clearKnownSchemes();
-            showToast('已重置授权记录，下次打开协议将停留引导勾选');
-          });
+      const resetRow = el('div', 'ql-btn-wrap');
+      const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
+      resetBtn.type = 'button';
+      resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
+      resetBtn.addEventListener('click', () => {
+        runSafe(async () => {
+          await store.clearKnownSchemes();
+          showToast('已重置授权记录，下次打开协议将停留引导勾选');
         });
-        resetRow.appendChild(resetBtn);
-        wrap.appendChild(resetRow);
-      }
+      });
+      resetRow.appendChild(resetBtn);
+      wrap.appendChild(resetRow);
 
       wrap.appendChild(el('div', 'ql-divider'));
 
@@ -1366,7 +1364,7 @@
       const tipText =
         state.settings.launchMode === 'relay'
           ? '同源中转模式：每种协议全站只需勾选一次“始终允许”，之后拉起软件约 1 秒自动关闭中转页并切回原网页。'
-          : '原页直连模式（默认）：在网页边缘点击直接拉起软件，绝不新开标签页、浏览器保持原网页。如希望跨网站只确认一次，可切至“同源中转”。';
+          : '原页直连模式（默认）：在网页边缘点击直接拉起软件，绝不新开标签页、浏览器保持原网页；通过工具栏弹窗或独立标签页启动自定义协议时仍会使用同源中转页。如希望跨网站只确认一次，可切至“同源中转”。';
       const tip = el('div', 'ql-tip-box', tipText);
       wrap.appendChild(tip);
 
