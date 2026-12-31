@@ -436,7 +436,8 @@
       font-size: 21px;
     }
 
-    .ql-avatar.is-image {
+    .ql-avatar.is-image,
+    .ql-avatar.is-favicon {
       background: var(--ql-bg);
       border: 1px solid var(--ql-border);
     }
@@ -446,6 +447,11 @@
       height: 100%;
       object-fit: cover;
       display: block;
+    }
+
+    .ql-avatar.is-favicon img {
+      object-fit: contain;
+      padding: 5px;
     }
 
     .ql-card-name {
@@ -539,6 +545,10 @@
 
     .ql-row .ql-avatar.is-emoji {
       font-size: 18px;
+    }
+
+    .ql-row .ql-avatar.is-favicon img {
+      padding: 4px;
     }
 
     .ql-row-info {

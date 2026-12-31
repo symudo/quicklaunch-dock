@@ -39,6 +39,14 @@
     });
   }
 
+  function applyLetterBadge(avatar, item, protocol) {
+    avatar.classList.remove('is-image', 'is-favicon');
+    avatar.textContent = '';
+    const badge = protocol.getBadgeInfo(item.name, item.url);
+    avatar.style.background = badge.gradient;
+    avatar.textContent = badge.char;
+  }
+
   function createAvatarNode(item, protocol) {
     const avatar = el('span', 'ql-avatar');
     avatar.setAttribute('aria-hidden', 'true');
@@ -50,21 +58,38 @@
     if (item.iconType === 'image' && item.iconValue && protocol.validateImageUrl(item.iconValue)) {
       avatar.classList.add('is-image');
       const img = document.createElement('img');
-      img.src = item.iconValue;
       img.alt = '';
       img.onerror = () => {
-        avatar.classList.remove('is-image');
-        avatar.textContent = '';
-        const badge = protocol.getBadgeInfo(item.name, item.url);
-        avatar.style.background = badge.gradient;
-        avatar.textContent = badge.char;
+        applyLetterBadge(avatar, item, protocol);
       };
+      img.src = item.iconValue;
       avatar.appendChild(img);
       return avatar;
     }
-    const badge = protocol.getBadgeInfo(item.name, item.url);
-    avatar.style.background = badge.gradient;
-    avatar.textContent = badge.char;
+    if (item.iconType === 'auto' && typeof protocol.getAutoFaviconUrl === 'function') {
+      const faviconUrl = protocol.getAutoFaviconUrl(item.url);
+      if (faviconUrl) {
+        avatar.classList.add('is-image', 'is-favicon');
+        const img = document.createElement('img');
+        img.alt = '';
+        img.referrerPolicy = 'no-referrer';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        const fallbackToBadge = () => {
+          applyLetterBadge(avatar, item, protocol);
+        };
+        img.onerror = fallbackToBadge;
+        img.onload = () => {
+          if (img.naturalWidth === 0) {
+            fallbackToBadge();
+          }
+        };
+        img.src = faviconUrl;
+        avatar.appendChild(img);
+        return avatar;
+      }
+    }
+    applyLetterBadge(avatar, item, protocol);
     return avatar;
   }
 
@@ -891,7 +916,7 @@
       const iconDetailBox = el('div');
 
       const types = [
-        { key: 'auto', label: '首字徽章' },
+        { key: 'auto', label: '自动图标' },
         { key: 'emoji', label: 'Emoji' },
         { key: 'image', label: '图片图标' }
       ];

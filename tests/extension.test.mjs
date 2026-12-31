@@ -2272,3 +2272,201 @@ test('dock.js：原生 button 拉手、关闭态 drawer inert、键盘展开聚�
   assert.equal(handle.getAttribute('aria-expanded'), 'false');
   assert.equal(getActiveElement(), handle);
 });
+
+test('Manifest 权限与 web_accessible_resources：Chrome 启用 favicon，Firefox 保持不变', () => {
+  const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.firefox.json'), 'utf8'));
+
+  assert.ok(chromeManifest.permissions.includes('storage'));
+  assert.ok(chromeManifest.permissions.includes('favicon'));
+  assert.ok(Array.isArray(chromeManifest.web_accessible_resources));
+  const faviconResource = chromeManifest.web_accessible_resources.find(
+    (entry) => Array.isArray(entry.resources) && entry.resources.includes('_favicon/*')
+  );
+  assert.ok(faviconResource, 'manifest.json 缺少 _favicon/* 的 web_accessible_resources 声明');
+  assert.deepEqual(faviconResource.matches, ['http://*/*', 'https://*/*']);
+
+  assert.deepEqual(firefoxManifest.permissions, ['storage']);
+  assert.equal(firefoxManifest.permissions.includes('favicon'), false);
+});
+
+test('protocol.getAutoFaviconUrl：按运行环境解析网页 Favicon，跳过自定义协议与非法链接', () => {
+  const chromiumRuntime = {
+    getURL(rel) {
+      return 'chrome-extension://abcdef123456/' + rel.replace(/^\/+/, '');
+    },
+    getManifest() {
+      return { permissions: ['storage', 'favicon'] };
+    }
+  };
+
+  const chromiumNoPermRuntime = {
+    getURL(rel) {
+      return 'chrome-extension://abcdef123456/' + rel.replace(/^\/+/, '');
+    },
+    getManifest() {
+      return { permissions: ['storage'] };
+    }
+  };
+
+  const firefoxRuntime = {
+    getURL(rel) {
+      return 'moz-extension://ff-uuid/' + rel.replace(/^\/+/, '');
+    },
+    getManifest() {
+      return { permissions: ['storage'] };
+    }
+  };
+
+  // Chromium 具备 favicon 权限时返回 _favicon/ 扩展地址
+  const chromeFav = protocol.getAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', chromiumRuntime);
+  assert.ok(chromeFav);
+  const parsedChromeFav = new URL(chromeFav);
+  assert.equal(parsedChromeFav.protocol, 'chrome-extension:');
+  assert.equal(parsedChromeFav.host, 'abcdef123456');
+  assert.equal(parsedChromeFav.pathname, '/_favicon/');
+  assert.equal(parsedChromeFav.searchParams.get('pageUrl'), 'https://github.com/symudo/quicklaunch-dock');
+  assert.ok(Number(parsedChromeFav.searchParams.get('size')) >= 32);
+
+  // Firefox 与无 favicon 权限环境回退到 origin/favicon.ico
+  assert.equal(
+    protocol.getAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', firefoxRuntime),
+    'https://github.com/favicon.ico'
+  );
+  assert.equal(
+    protocol.getAutoFaviconUrl('http://localhost:3000/dashboard', firefoxRuntime),
+    'http://localhost:3000/favicon.ico'
+  );
+  assert.equal(
+    protocol.getAutoFaviconUrl('https://example.com/page', chromiumNoPermRuntime),
+    'https://example.com/favicon.ico'
+  );
+  assert.equal(
+    protocol.getAutoFaviconUrl('https://example.com/page', null),
+    'https://example.com/favicon.ico'
+  );
+
+  // 自定义协议与非法/被拦截链接返回 null（不触发图片请求）
+  assert.equal(protocol.getAutoFaviconUrl('vscode://', chromiumRuntime), null);
+  assert.equal(protocol.getAutoFaviconUrl('obsidian://open?vault=Notes', chromiumRuntime), null);
+  assert.equal(protocol.getAutoFaviconUrl('mailto:dev@example.com', firefoxRuntime), null);
+  assert.equal(protocol.getAutoFaviconUrl('javascript:alert(1)', chromiumRuntime), null);
+  assert.equal(protocol.getAutoFaviconUrl('file:///etc/hosts', chromiumRuntime), null);
+  assert.equal(protocol.getAutoFaviconUrl('', chromiumRuntime), null);
+});
+
+test('panel.js 与 styles.js：auto 模式自动渲染网页 Favicon、错误/0x0 回退首字徽章并更新表单标签', async () => {
+  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  assert.match(PANEL_CSS, /\.ql-avatar\.is-favicon\s+img\s*\{[^}]*object-fit:\s*contain[^}]*padding:/s);
+
+  const { mockChrome } = createMockChrome();
+  mockChrome.runtime.getManifest = () => ({ permissions: ['storage', 'favicon'] });
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'GitHub', url: 'https://github.com', iconType: 'auto' },
+    { name: 'EmptyIcon', url: 'https://empty.example.com', iconType: 'auto' },
+    { name: 'BrokenIcon', url: 'https://broken.example.com', iconType: 'auto' },
+    { name: 'VS Code', url: 'vscode://', iconType: 'auto' },
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'emoji', iconValue: '📝' },
+    { name: 'CustomImg', url: 'https://custom.example.com', iconType: 'image', iconValue: 'https://custom.example.com/logo.png' }
+  ]);
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const cards = container.querySelectorAll('.ql-card');
+  assert.equal(cards.length, 6);
+
+  // 1. 网页 auto 项：渲染带 is-favicon 的 <img>，包含隐私与懒加载属性
+  const ghAvatar = cards[0].querySelector('.ql-avatar');
+  assert.equal(ghAvatar.classList.contains('is-favicon'), true);
+  assert.equal(ghAvatar.classList.contains('is-image'), true);
+  const ghImg = ghAvatar.children[0];
+  assert.equal(ghImg.tagName, 'IMG');
+  assert.equal(ghImg.referrerPolicy, 'no-referrer');
+  assert.equal(ghImg.loading, 'lazy');
+  assert.equal(ghImg.decoding, 'async');
+  assert.ok(ghImg.src.startsWith('chrome-extension://mock-ext-id/_favicon/?'));
+  // 正常加载（naturalWidth > 0）保持图片不变
+  ghImg.naturalWidth = 32;
+  ghImg.onload();
+  assert.equal(ghAvatar.classList.contains('is-favicon'), true);
+  assert.equal(ghAvatar.children.length, 1);
+
+  // 2. 0x0 响应：onload 时 naturalWidth === 0 自动回退首字徽章
+  const emptyAvatar = cards[1].querySelector('.ql-avatar');
+  const emptyImg = emptyAvatar.children[0];
+  assert.equal(emptyImg.tagName, 'IMG');
+  emptyImg.naturalWidth = 0;
+  emptyImg.onload();
+  assert.equal(emptyAvatar.classList.contains('is-favicon'), false);
+  assert.equal(emptyAvatar.classList.contains('is-image'), false);
+  assert.equal(emptyAvatar.children.length, 0);
+  assert.equal(emptyAvatar.textContent, 'E');
+  assert.ok(emptyAvatar.style.background.startsWith('linear-gradient('));
+
+  // 3. 加载失败：onerror 自动回退首字徽章
+  const brokenAvatar = cards[2].querySelector('.ql-avatar');
+  const brokenImg = brokenAvatar.children[0];
+  assert.equal(brokenImg.tagName, 'IMG');
+  brokenImg.onerror();
+  assert.equal(brokenAvatar.classList.contains('is-favicon'), false);
+  assert.equal(brokenAvatar.classList.contains('is-image'), false);
+  assert.equal(brokenAvatar.children.length, 0);
+  assert.equal(brokenAvatar.textContent, 'B');
+  assert.ok(brokenAvatar.style.background.startsWith('linear-gradient('));
+
+  // 4. 自定义协议 auto 项：直接渲染首字徽章，不创建 <img>
+  const vscodeAvatar = cards[3].querySelector('.ql-avatar');
+  assert.equal(vscodeAvatar.classList.contains('is-favicon'), false);
+  assert.equal(vscodeAvatar.children.length, 0);
+  assert.equal(vscodeAvatar.textContent, 'V');
+
+  // 5. 手动 emoji 与 image 项保持原有行为
+  const emojiAvatar = cards[4].querySelector('.ql-avatar');
+  assert.equal(emojiAvatar.classList.contains('is-emoji'), true);
+  assert.equal(emojiAvatar.textContent, '📝');
+
+  const customImgAvatar = cards[5].querySelector('.ql-avatar');
+  assert.equal(customImgAvatar.classList.contains('is-image'), true);
+  assert.equal(customImgAvatar.classList.contains('is-favicon'), false);
+  assert.equal(customImgAvatar.children[0].src, 'https://custom.example.com/logo.png');
+
+  // 6. 表单视图的 auto 选项按钮更名为「自动图标」
+  const formContainer = doc.createElement('div');
+  const formApi = ctx.QLDock.mountPanel(formContainer, { mode: 'popup', initialView: 'form' });
+  await new Promise((r) => setTimeout(r, 40));
+  const segLabels = formContainer.querySelectorAll('.ql-seg-btn').map((b) => b.textContent);
+  assert.deepEqual(segLabels, ['自动图标', 'Emoji', '图片图标']);
+
+  formApi.destroy();
+  api.destroy();
+});
