@@ -144,17 +144,11 @@
     };
   }
 
-  function getSchemeLabel(url) {
-    const match = SCHEME_REGEX.exec((url || '').trim());
-    return match ? match[1].toLowerCase() + '://' : '';
-  }
-
   const api = {
     validateUrl,
     validateImageUrl,
     takeGraphemes,
-    getBadgeInfo,
-    getSchemeLabel
+    getBadgeInfo
   };
 
   global.QLDock = global.QLDock || {};

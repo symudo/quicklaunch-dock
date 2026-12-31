@@ -88,7 +88,7 @@
       pinned: false,
       filePicking: false,
       searchFocused: false,
-      regDraft: null, // { fileName, skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
+      regDraft: null, // { skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
       toast: ''
     };
 
@@ -217,7 +217,6 @@
           };
         });
         state.regDraft = {
-          fileName: file.name || 'protocols.reg',
           skippedKeys: parsed.skippedKeys || 0,
           entries
         };
