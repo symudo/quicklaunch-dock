@@ -11,11 +11,11 @@
   const titleEl = document.getElementById('title');
   const urlBoxEl = document.getElementById('urlBox');
   const statusEl = document.getElementById('status');
-  const retryBtn = document.getElementById('retryBtn');
-  const markKnownBtn = document.getElementById('markKnownBtn');
-  const pauseBtn = document.getElementById('pauseBtn');
-  const revokeKnownBtn = document.getElementById('revokeKnownBtn');
-  const closeBtn = document.getElementById('closeBtn');
+  const retryBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('retryBtn'));
+  const markKnownBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('markKnownBtn'));
+  const pauseBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('pauseBtn'));
+  const revokeKnownBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('revokeKnownBtn'));
+  const closeBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('closeBtn'));
 
   const FIRST_USE_STATUS =
     '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开，完成后点击下方“已勾选，以后自动关”以启用后续自动关闭。';
