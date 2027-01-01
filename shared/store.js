@@ -197,27 +197,12 @@
     return { items, settings };
   }
 
-  async function loadSettings() {
-    const data = await storageGet([STORAGE_KEY_SETTINGS]);
-    return normalizeSettings(data[STORAGE_KEY_SETTINGS]);
-  }
-
   let writeQueue = Promise.resolve();
 
   function enqueueWrite(task) {
     const run = writeQueue.then(task, task);
     writeQueue = run.catch(() => {});
     return run;
-  }
-
-  async function writeItemsUnlocked(items) {
-    const clean = normalizeItemsList(items);
-    await storageSet({ [STORAGE_KEY_ITEMS]: clean });
-    return clean;
-  }
-
-  function saveItems(items) {
-    return enqueueWrite(() => writeItemsUnlocked(items));
   }
 
   function saveSettings(partial) {
@@ -513,8 +498,6 @@
     loadItems,
     loadSettings,
     loadAll,
-    loadSettings,
-    saveItems,
     saveSettings,
     toggleHiddenHost,
     getKnownSchemes,
