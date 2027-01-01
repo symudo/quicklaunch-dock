@@ -1282,11 +1282,12 @@ test('panel.js mountPanel 选择性刷新：非 layout 设置变更不重建列�
   mounted.destroy();
 });
 
-function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, deferInitialGet = false, mountPanelSpy = null } = {}) {
+function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, deferInitialGet = false, mountPanelSpy = null, enableResizeObserver = false } = {}) {
   const storageData = structuredClone(initialStorage);
   const storageReads = [];
   const changeListeners = [];
   const pendingGets = [];
+  const resizeObservers = [];
 
   class FakeClassList {
     constructor() {
@@ -1325,7 +1326,19 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this.id = '';
       this._className = '';
       this.classList = new FakeClassList();
-      this.style = { cssText: '', display: '', top: '', bottom: '' };
+      const styleBacking = { cssText: '', display: '', top: '', bottom: '' };
+      this.styleWrites = { top: 0, bottom: 0 };
+      const styleWrites = this.styleWrites;
+      this.style = {
+        get cssText() { return styleBacking.cssText; },
+        set cssText(v) { styleBacking.cssText = v; },
+        get display() { return styleBacking.display; },
+        set display(v) { styleBacking.display = v; },
+        get top() { return styleBacking.top; },
+        set top(v) { styleWrites.top += 1; styleBacking.top = v; },
+        get bottom() { return styleBacking.bottom; },
+        set bottom(v) { styleWrites.bottom += 1; styleBacking.bottom = v; }
+      };
       this.attributes = new Map();
       this.children = [];
       this.parentNode = null;
@@ -1580,6 +1593,33 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
     clearTimeout,
     console
   };
+  if (enableResizeObserver) {
+    sandbox.ResizeObserver = class MockResizeObserver {
+      constructor(cb) {
+        this.cb = cb;
+        this.observed = new Set();
+        this.observeCalls = 0;
+        this.unobserveCalls = 0;
+        this.disconnectCalls = 0;
+        resizeObservers.push(this);
+      }
+      observe(target) {
+        this.observeCalls += 1;
+        this.observed.add(target);
+      }
+      unobserve(target) {
+        this.unobserveCalls += 1;
+        this.observed.delete(target);
+      }
+      disconnect() {
+        this.disconnectCalls += 1;
+        this.observed.clear();
+      }
+      trigger(entries = []) {
+        this.cb(entries, this);
+      }
+    };
+  }
   sandbox.globalThis = sandbox;
   sandbox.window = sandbox;
   sandbox.top = sandbox;
@@ -1623,6 +1663,7 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
     wrap,
     handleHit,
     drawer,
+    resizeObservers,
     getMountPanelCalls: () => mountPanelCalls,
     flushInitialGet() {
       while (pendingGets.length > 0) pendingGets.shift()();
@@ -3885,3 +3926,206 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   dockSettingsApi.destroy();
   dockApi.destroy();
 });
+
+test('content/dock.js 监听抽屉高度变化并在上下半屏（topPercent 54% / 58%）视图切换时自动重钳位', async () => {
+  // 1. 上半屏（topPercent = 54%，vh = 700）：无 ResizeObserver 时通过 panel.js onRender 立即重钳位
+  const topHarness = createDockTestHarness({
+    hostname: 'example.com',
+    enableResizeObserver: false,
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 54,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await topHarness.settle();
+  topHarness.sandbox.innerHeight = 700;
+  topHarness.drawer.mockOffsetHeight = 220;
+  topHarness.handleHit.dispatchEvent({ type: 'click' });
+  await topHarness.settle();
+
+  // 紧凑列表（220px）：锚定在拉手附近 top = 330px
+  assert.equal(topHarness.drawer.style.top, '330px');
+  assert.equal(topHarness.drawer.style.bottom, 'auto');
+
+  // 切换到 Settings（高度增至 520px）：通过 onRender 立即重钳位到 top = 168px（bottom = 688 <= 700 - 12）
+  topHarness.drawer.mockOffsetHeight = 520;
+  const settingsBtn = topHarness.drawer.querySelectorAll('.ql-icon-btn').find((b) => b.title === '设置与备份');
+  assert.ok(settingsBtn);
+  settingsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(topHarness.drawer.style.top, '168px');
+  assert.equal(topHarness.drawer.style.bottom, 'auto');
+  assert.equal(topHarness.storageData.qldock_settings_v1.topPercent, 54);
+
+  // 返回紧凑列表（高度回落至 220px）：重新锚定回 top = 330px
+  topHarness.drawer.mockOffsetHeight = 220;
+  const backBtn = topHarness.drawer.querySelectorAll('.ql-icon-btn').find((b) => b.title === '返回');
+  assert.ok(backBtn);
+  backBtn.dispatchEvent({ type: 'click' });
+  assert.equal(topHarness.drawer.style.top, '330px');
+  assert.equal(topHarness.drawer.style.bottom, 'auto');
+
+  // 切换到新增表单（高度增至 520px）：再次重钳位到 top = 168px
+  topHarness.drawer.mockOffsetHeight = 520;
+  const addBtn = topHarness.drawer.querySelectorAll('.ql-icon-btn').find((b) => b.title === '新增快捷方式');
+  assert.ok(addBtn);
+  addBtn.dispatchEvent({ type: 'click' });
+  assert.equal(topHarness.drawer.style.top, '168px');
+  assert.equal(topHarness.drawer.style.bottom, 'auto');
+
+  // 2. 下半屏（topPercent = 58%，vh = 700）：启用 ResizeObserver 覆盖上下切换
+  const bottomHarness = createDockTestHarness({
+    hostname: 'example.com',
+    enableResizeObserver: true,
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'Obsidian', url: 'obsidian://', iconType: 'auto', iconValue: '' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 58,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await bottomHarness.settle();
+  bottomHarness.sandbox.innerHeight = 700;
+  bottomHarness.drawer.mockOffsetHeight = 220;
+  bottomHarness.handleHit.dispatchEvent({ type: 'click' });
+  await bottomHarness.settle();
+
+  // 紧凑列表（220px）：锚定在拉手附近 bottom = 246px
+  assert.equal(bottomHarness.drawer.style.bottom, '246px');
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+
+  // 仅由 ResizeObserver 通知高度增至 520px（例如内容异步展开/列表项变化）-> 重钳位至 bottom = 168px（top = 700 - 168 - 520 = 12）
+  assert.equal(bottomHarness.resizeObservers.length, 1);
+  bottomHarness.drawer.mockOffsetHeight = 520;
+  bottomHarness.resizeObservers[0].trigger([{ target: bottomHarness.drawer }]);
+  assert.equal(bottomHarness.drawer.style.bottom, '168px');
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+  assert.equal(bottomHarness.storageData.qldock_settings_v1.topPercent, 58);
+
+  // 高度回落至 220px -> 重新锚定回 bottom = 246px
+  bottomHarness.drawer.mockOffsetHeight = 220;
+  bottomHarness.resizeObservers[0].trigger([{ target: bottomHarness.drawer }]);
+  assert.equal(bottomHarness.drawer.style.bottom, '246px');
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+});
+
+test('content/dock.js ResizeObserver 暂停/恢复、跳过重复内联样式写入与极短视口 vh-24 上限钳位', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    enableResizeObserver: true,
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 54,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  // 关闭状态下尚未创建或启动 ResizeObserver
+  assert.equal(harness.resizeObservers.length, 0);
+
+  // 打开抽屉后开始 observe
+  harness.sandbox.innerHeight = 700;
+  harness.drawer.mockOffsetHeight = 520;
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+
+  assert.equal(harness.resizeObservers.length, 1);
+  const obs = harness.resizeObservers[0];
+  assert.equal(obs.observed.has(harness.drawer), true);
+  assert.equal(harness.drawer.style.top, '168px');
+  assert.equal(harness.drawer.style.bottom, 'auto');
+
+  // 相同高度下再次触发 ResizeObserver 与 window resize 不应重复写入内联样式
+  const topWritesBefore = harness.drawer.styleWrites.top;
+  const bottomWritesBefore = harness.drawer.styleWrites.bottom;
+  obs.trigger([{ target: harness.drawer }]);
+  harness.sandbox.dispatchWindowEvent({ type: 'resize' });
+  assert.equal(harness.drawer.styleWrites.top, topWritesBefore);
+  assert.equal(harness.drawer.styleWrites.bottom, bottomWritesBefore);
+
+  // 极短视口（vh = 120，vh - 24 = 96 < Math.round(120 * 0.82) = 98）：有效高度受 vh - 24 约束且偏移钳位 >= 12
+  harness.sandbox.innerHeight = 120;
+  harness.drawer.mockOffsetHeight = 110;
+  harness.sandbox.dispatchWindowEvent({ type: 'resize' });
+  assert.equal(harness.drawer.style.top, '12px');
+  assert.equal(harness.drawer.style.bottom, 'auto');
+
+  // 关闭抽屉时取消 observe，且滞后触发的回调不会读取 offsetHeight 或改写样式
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  assert.equal(obs.observed.has(harness.drawer), false);
+  const readsWhenClosed = harness.drawer.offsetHeightReads;
+  const topWritesWhenClosed = harness.drawer.styleWrites.top;
+  harness.drawer.mockOffsetHeight = 400;
+  obs.trigger([{ target: harness.drawer }]);
+  assert.equal(harness.drawer.offsetHeightReads, readsWhenClosed);
+  assert.equal(harness.drawer.styleWrites.top, topWritesWhenClosed);
+
+  // 重新展开后恢复 observe；进入全屏隐藏时立即取消 observe 并忽略回调
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  assert.equal(obs.observed.has(harness.drawer), true);
+  harness.mockDocument.fullscreenElement = {};
+  harness.mockDocument.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(obs.observed.has(harness.drawer), false);
+  const readsWhenFullscreen = harness.drawer.offsetHeightReads;
+  harness.drawer.mockOffsetHeight = 500;
+  obs.trigger([{ target: harness.drawer }]);
+  assert.equal(harness.drawer.offsetHeightReads, readsWhenFullscreen);
+});
+
+test('shared/panel.js mountPanel：render() 末尾触发可选 onRender 回调', async () => {
+  let renderCount = 0;
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'auto', iconValue: '' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    },
+    mountPanelSpy(container, options, origMountPanel) {
+      assert.equal(typeof options.onRender, 'function');
+      return origMountPanel(container, {
+        ...options,
+        onRender() {
+          renderCount += 1;
+          options.onRender();
+        }
+      });
+    }
+  });
+  await harness.settle();
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.ok(renderCount >= 1);
+
+  const countAfterInit = renderCount;
+  const settingsBtn = harness.drawer.querySelectorAll('.ql-icon-btn').find((b) => b.title === '设置与备份');
+  assert.ok(settingsBtn);
+  settingsBtn.dispatchEvent({ type: 'click' });
+  assert.equal(renderCount, countAfterInit + 1);
+
+  const backBtn = harness.drawer.querySelectorAll('.ql-icon-btn').find((b) => b.title === '返回');
+  assert.ok(backBtn);
+  backBtn.dispatchEvent({ type: 'click' });
+  assert.equal(renderCount, countAfterInit + 2);
+});
+

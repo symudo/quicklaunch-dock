@@ -656,6 +656,12 @@
       }
     }
 
+    function notifyRender() {
+      if (typeof opts.onRender === 'function') {
+        opts.onRender();
+      }
+    }
+
     function showToast(msg) {
       state.toast = msg;
       renderToastOnly();
@@ -1936,6 +1942,7 @@
         panel.appendChild(renderListView());
       }
       notifyLock();
+      notifyRender();
     }
 
     function refreshListInPlace() {
