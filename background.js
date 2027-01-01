@@ -149,6 +149,112 @@ function isLauncherSender(sender) {
   );
 }
 
+function manifestDeclaresFaviconPermission() {
+  try {
+    if (!chrome.runtime || typeof chrome.runtime.getManifest !== 'function') {
+      return false;
+    }
+    const manifest = chrome.runtime.getManifest();
+    if (!manifest) return false;
+    const perms = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+    const optPerms = Array.isArray(manifest.optional_permissions) ? manifest.optional_permissions : [];
+    return perms.includes('favicon') || optPerms.includes('favicon');
+  } catch (_) {
+    return false;
+  }
+}
+
+function queryFaviconPermissionGranted() {
+  if (!manifestDeclaresFaviconPermission()) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    try {
+      if (!chrome.permissions || typeof chrome.permissions.contains !== 'function') {
+        resolve(false);
+        return;
+      }
+      chrome.permissions.contains({ permissions: ['favicon'] }, (granted) => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          resolve(false);
+          return;
+        }
+        resolve(Boolean(granted));
+      });
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+function applyFaviconPermissionState(granted) {
+  const store = globalThis.QLDock && globalThis.QLDock.store;
+  if (!store || typeof store.getFaviconPermissionGranted !== 'function') {
+    return Promise.resolve(false);
+  }
+  const nextGranted = Boolean(granted);
+  return store
+    .getFaviconPermissionGranted()
+    .then((prevGranted) => {
+      if (prevGranted !== nextGranted) {
+        return store.setFaviconPermissionGranted(nextGranted);
+      }
+      return nextGranted;
+    })
+    .then(() => {
+      if (!nextGranted && typeof store.loadSettings === 'function' && typeof store.saveSettings === 'function') {
+        return store.loadSettings().then((settings) => {
+          if (settings && settings.autoFavicon) {
+            return store.saveSettings({ autoFavicon: false });
+          }
+          return settings;
+        });
+      }
+      return undefined;
+    })
+    .then(() => nextGranted)
+    .catch(() => false);
+}
+
+function syncFaviconPermissionState() {
+  if (!globalThis.QLDock || !globalThis.QLDock.store) {
+    return Promise.resolve(false);
+  }
+  return queryFaviconPermissionGranted().then((granted) => applyFaviconPermissionState(granted));
+}
+
+if (chrome.permissions) {
+  if (chrome.permissions.onAdded && typeof chrome.permissions.onAdded.addListener === 'function') {
+    chrome.permissions.onAdded.addListener((added) => {
+      if (added && Array.isArray(added.permissions) && added.permissions.includes('favicon')) {
+        applyFaviconPermissionState(true);
+      }
+    });
+  }
+  if (chrome.permissions.onRemoved && typeof chrome.permissions.onRemoved.addListener === 'function') {
+    chrome.permissions.onRemoved.addListener((removed) => {
+      if (removed && Array.isArray(removed.permissions) && removed.permissions.includes('favicon')) {
+        applyFaviconPermissionState(false);
+      }
+    });
+  }
+}
+
+if (chrome.runtime) {
+  if (chrome.runtime.onStartup && typeof chrome.runtime.onStartup.addListener === 'function') {
+    chrome.runtime.onStartup.addListener(() => {
+      syncFaviconPermissionState();
+    });
+  }
+  if (chrome.runtime.onInstalled && typeof chrome.runtime.onInstalled.addListener === 'function') {
+    chrome.runtime.onInstalled.addListener(() => {
+      syncFaviconPermissionState();
+    });
+  }
+}
+
+syncFaviconPermissionState();
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) {
     return false;
