@@ -2183,9 +2183,11 @@ function createMiniDom() {
   const docListeners = new Map();
   const winListeners = new Map();
   const rootEl = new MiniElement('html');
+  const headEl = new MiniElement('head');
 
   const doc = {
     documentElement: rootEl,
+    head: headEl,
     body: rootEl,
     fullscreenElement: null,
     createElement: (tag) => new MiniElement(tag),
@@ -2204,7 +2206,7 @@ function createMiniDom() {
 
   const win = {
     innerHeight: 800,
-    location: { hostname: 'example.com' },
+    location: { hostname: 'example.com', search: '' },
     addEventListener(type, fn, options) {
       if (!winListeners.has(type)) winListeners.set(type, []);
       winListeners.get(type).push({ fn, once: Boolean(options && options.once) });
@@ -3884,4 +3886,395 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   popupSettingsApi.destroy();
   dockSettingsApi.destroy();
   dockApi.destroy();
+});
+
+function createPanelVmContext(mockChrome, doc, win) {
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+  win.QLDock = ctx.QLDock;
+  return ctx;
+}
+
+test('popup/popup.js：缺少 #app 或 window.QLDock 时安全早退，不注入样式也不报错', () => {
+  const popupCode = fs.readFileSync(path.join(ROOT, 'popup/popup.js'), 'utf8');
+
+  // 1. 缺少 #app，但存在 window.QLDock
+  {
+    const { doc, win } = createMiniDom();
+    let mountCalled = 0;
+    win.location.search = '?tab=1&view=settings';
+    win.QLDock = {
+      PANEL_CSS: '.ql-panel {}',
+      mountPanel() {
+        mountCalled += 1;
+        return {};
+      }
+    };
+    const ctx = { document: doc, window: win, URLSearchParams };
+    assert.doesNotThrow(() => vm.runInNewContext(popupCode, ctx, { filename: 'popup/popup.js' }));
+    assert.equal(mountCalled, 0);
+    assert.equal(doc.head.children.length, 0);
+    assert.equal(doc.body.classList.contains('is-tab-page'), false);
+    assert.equal(doc.body.getAttribute('data-theme'), null);
+  }
+
+  // 2. 存在 #app，但缺少 window.QLDock
+  {
+    const { doc, win } = createMiniDom();
+    const app = doc.createElement('div');
+    app.setAttribute('id', 'app');
+    doc.body.appendChild(app);
+    win.location.search = '?tab=1';
+    const ctx = { document: doc, window: win, URLSearchParams };
+    assert.doesNotThrow(() => vm.runInNewContext(popupCode, ctx, { filename: 'popup/popup.js' }));
+    assert.equal(doc.head.children.length, 0);
+    assert.equal(doc.body.classList.contains('is-tab-page'), false);
+    assert.equal(doc.body.getAttribute('data-theme'), null);
+  }
+});
+
+test('popup/popup.js：默认弹窗模式（?）与独立标签页模式（?tab=1&view=settings）的样式注入、主题同步与 Escape 委派', async () => {
+  const popupCode = fs.readFileSync(path.join(ROOT, 'popup/popup.js'), 'utf8');
+
+  // 1. 默认弹窗模式（?）
+  {
+    const { mockChrome } = createMockChrome();
+    const { doc, win } = createMiniDom();
+    win.location.search = '?';
+    const app = doc.createElement('div');
+    app.setAttribute('id', 'app');
+    doc.body.appendChild(app);
+
+    const ctx = createPanelVmContext(mockChrome, doc, win);
+    const origMount = ctx.QLDock.mountPanel;
+    let capturedOpts = null;
+    let capturedApi = null;
+    ctx.QLDock.mountPanel = (container, opts) => {
+      capturedOpts = opts;
+      capturedApi = origMount(container, opts);
+      return capturedApi;
+    };
+
+    vm.runInNewContext(popupCode, ctx, { filename: 'popup/popup.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 注入 PANEL_CSS 到 document.head
+    assert.equal(doc.head.children.length, 1);
+    assert.equal(doc.head.children[0].tagName, 'STYLE');
+    assert.equal(doc.head.children[0].textContent, ctx.QLDock.PANEL_CSS);
+
+    // 非 tab 模式不得在 document.body 设置 is-tab-page 或 data-theme
+    assert.equal(doc.body.classList.contains('is-tab-page'), false);
+    assert.equal(doc.body.getAttribute('data-theme'), null);
+    assert.equal(capturedOpts.mode, 'popup');
+    assert.equal(capturedOpts.initialView, 'list');
+    assert.ok(app.querySelector('.ql-panel.is-popup'), '弹窗模式应挂载 .ql-panel.is-popup');
+
+    // 设置变更时仅同步 #app 的 data-theme，不污染 document.body
+    await ctx.QLDock.store.saveSettings({ theme: 'dark' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(app.getAttribute('data-theme'), 'dark');
+    assert.equal(doc.body.getAttribute('data-theme'), null);
+
+    // 空 theme 回退为 auto
+    capturedOpts.onSettingsChange({});
+    assert.equal(app.getAttribute('data-theme'), 'auto');
+    assert.equal(doc.body.getAttribute('data-theme'), null);
+
+    // 列表视图且搜索框为空时 handleEscape() 返回 false，Escape 不调用 preventDefault()
+    const escUnhandled = { type: 'keydown', key: 'Escape' };
+    doc.dispatchEvent(escUnhandled);
+    assert.equal(Boolean(escUnhandled.defaultPrevented), false);
+
+    // 切换到设置视图后 handleEscape() 返回 true，Escape 必须调用 preventDefault()
+    const settingsBtn = app.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === '设置与备份');
+    assert.ok(settingsBtn);
+    settingsBtn.click();
+    const escHandled = { type: 'keydown', key: 'Escape' };
+    doc.dispatchEvent(escHandled);
+    assert.equal(escHandled.defaultPrevented, true);
+
+    capturedApi.destroy();
+  }
+
+  // 2. 独立标签页模式（?tab=1&view=settings）
+  {
+    const { mockChrome } = createMockChrome();
+    const { doc, win } = createMiniDom();
+    win.location.search = '?tab=1&view=settings';
+    const app = doc.createElement('div');
+    app.setAttribute('id', 'app');
+    doc.body.appendChild(app);
+
+    const ctx = createPanelVmContext(mockChrome, doc, win);
+    const origMount = ctx.QLDock.mountPanel;
+    let capturedOpts = null;
+    let capturedApi = null;
+    let bodyThemeBeforeMount = null;
+    ctx.QLDock.mountPanel = (container, opts) => {
+      bodyThemeBeforeMount = doc.body.getAttribute('data-theme');
+      capturedOpts = opts;
+      capturedApi = origMount(container, opts);
+      return capturedApi;
+    };
+
+    vm.runInNewContext(popupCode, ctx, { filename: 'popup/popup.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(doc.head.children.length, 1);
+    assert.equal(doc.head.children[0].tagName, 'STYLE');
+    assert.equal(doc.head.children[0].textContent, ctx.QLDock.PANEL_CSS);
+    assert.equal(doc.body.classList.contains('is-tab-page'), true);
+    assert.equal(bodyThemeBeforeMount, 'auto');
+    assert.equal(capturedOpts.mode, 'tab');
+    assert.equal(capturedOpts.initialView, 'settings');
+    assert.ok(app.querySelector('.ql-panel.is-tab'), '独立标签页模式应挂载 .ql-panel.is-tab');
+
+    // 设置变更时同时同步 #app 与 document.body 的 data-theme
+    await ctx.QLDock.store.saveSettings({ theme: 'dark' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(app.getAttribute('data-theme'), 'dark');
+    assert.equal(doc.body.getAttribute('data-theme'), 'dark');
+
+    // 初始在 settings 视图，第一次 Escape 由 handleEscape() 消费并 preventDefault()
+    const firstEsc = { type: 'keydown', key: 'Escape' };
+    doc.dispatchEvent(firstEsc);
+    assert.equal(firstEsc.defaultPrevented, true);
+
+    // 返回列表视图后，第二次 Escape 不再 preventDefault()
+    const secondEsc = { type: 'keydown', key: 'Escape' };
+    doc.dispatchEvent(secondEsc);
+    assert.equal(Boolean(secondEsc.defaultPrevented), false);
+
+    capturedApi.destroy();
+  }
+});
+
+test('panel.js：.reg 文件与 JSON 备份导入的 5MB 体积上限拦截', async () => {
+  const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
+  const { mockChrome } = createMockChrome();
+  const { doc, win } = createMiniDom();
+  const ctx = createPanelVmContext(mockChrome, doc, win);
+
+  let parseRegBufferCalls = 0;
+  const origParseRegBuffer = ctx.QLDock.regParser.parseRegBuffer;
+  ctx.QLDock.regParser.parseRegBuffer = (...args) => {
+    parseRegBufferCalls += 1;
+    return origParseRegBuffer(...args);
+  };
+
+  let importFromJsonCalls = 0;
+  const origImportFromJson = ctx.QLDock.store.importFromJson;
+  ctx.QLDock.store.importFromJson = (...args) => {
+    importFromJsonCalls += 1;
+    return origImportFromJson(...args);
+  };
+
+  // 1. regFileInput 选择超过 5MB 的 .reg 文件：显示超限 Toast，不调用 arrayBuffer() 与 parseRegBuffer()
+  const listContainer = doc.createElement('div');
+  const listApi = ctx.QLDock.mountPanel(listContainer, { mode: 'tab' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const regFileInput = listContainer
+    .querySelectorAll('input')
+    .find((el) => el.getAttribute('data-role') === 'reg-file-input');
+  assert.ok(regFileInput, '应存在持久化 regFileInput');
+
+  let regArrayBufferCalls = 0;
+  const oversizedRegFile = {
+    name: 'oversized.reg',
+    size: MAX_REG_FILE_BYTES + 1,
+    async arrayBuffer() {
+      regArrayBufferCalls += 1;
+      return new ArrayBuffer(0);
+    }
+  };
+
+  regFileInput.value = 'oversized.reg';
+  regFileInput.files = [oversizedRegFile];
+  regFileInput.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const listToast = listContainer.querySelector('.ql-toast');
+  assert.equal(listToast.classList.contains('ql-hidden'), false);
+  assert.equal(listToast.textContent, '文件超过 5MB，请仅导入包含自定义 URL 协议的 .reg 文件');
+  assert.equal(regFileInput.value, '');
+  assert.equal(regArrayBufferCalls, 0);
+  assert.equal(parseRegBufferCalls, 0);
+  listApi.destroy();
+
+  // 2. 设置页 importInput 选择超过 5MB 的 JSON 备份文件：显示超限 Toast，不调用 file.text() 与 store.importFromJson()
+  const settingsContainer = doc.createElement('div');
+  const settingsApi = ctx.QLDock.mountPanel(settingsContainer, { mode: 'tab', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const settingsPanel = settingsContainer.querySelector('.ql-panel');
+  const importInput = settingsPanel.querySelectorAll('input').find((el) => el.type === 'file');
+  assert.ok(importInput, '设置页应存在 JSON 导入文件选择器');
+
+  let jsonTextCalls = 0;
+  const oversizedJsonFile = {
+    name: 'oversized-backup.json',
+    size: MAX_REG_FILE_BYTES + 1,
+    async text() {
+      jsonTextCalls += 1;
+      return '{}';
+    }
+  };
+
+  importInput.value = 'oversized-backup.json';
+  importInput.files = [oversizedJsonFile];
+  importInput.dispatchEvent({ type: 'change' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const settingsToast = settingsContainer.querySelector('.ql-toast');
+  assert.equal(settingsToast.classList.contains('ql-hidden'), false);
+  assert.equal(settingsToast.textContent, '备份文件超过 5MB，无法导入');
+  assert.equal(importInput.value, '');
+  assert.equal(jsonTextCalls, 0);
+  assert.equal(importFromJsonCalls, 0);
+  settingsApi.destroy();
+});
+
+test('panel.js：卡片拖拽排序（bindDragSort）、同项/文件拖入保护、dragend 清理与搜索筛选禁用拖拽', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win } = createMiniDom();
+  const ctx = createPanelVmContext(mockChrome, doc, win);
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'Alpha', url: 'https://alpha.example.com', iconType: 'auto' },
+    { name: 'Beta', url: 'https://beta.example.com', iconType: 'auto' },
+    { name: 'Gamma', url: 'https://gamma.example.com', iconType: 'auto' }
+  ]);
+
+  const reorderCalls = [];
+  const origReorderItems = ctx.QLDock.store.reorderItems;
+  ctx.QLDock.store.reorderItems = async (fromId, toId) => {
+    reorderCalls.push([fromId, toId]);
+    return origReorderItems(fromId, toId);
+  };
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'tab' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  let cards = container.querySelectorAll('.ql-card');
+  assert.equal(cards.length, 3);
+  const id0 = cards[0].getAttribute('data-item-id');
+  const id2 = cards[2].getAttribute('data-item-id');
+  assert.ok(id0 && id2);
+  for (const card of cards) {
+    assert.equal(card.draggable, true);
+  }
+
+  // 1. dragstart 添加 is-dragging 并写入 dataTransfer
+  const transferred = [];
+  const startTransfer = {
+    effectAllowed: '',
+    setData(type, val) {
+      transferred.push([type, val]);
+    }
+  };
+  cards[0].dispatchEvent({ type: 'dragstart', dataTransfer: startTransfer });
+  assert.equal(cards[0].classList.contains('is-dragging'), true);
+  assert.equal(startTransfer.effectAllowed, 'move');
+  assert.deepEqual(transferred, [['text/plain', id0]]);
+
+  // 2. 边界：拖放至同一卡片或携带 Files 的拖拽事件必须被忽略
+  const sameOver = { type: 'dragover', dataTransfer: { types: ['text/plain'], dropEffect: '' } };
+  cards[0].dispatchEvent(sameOver);
+  assert.equal(Boolean(sameOver.defaultPrevented), false);
+  assert.equal(cards[0].classList.contains('is-drag-over'), false);
+
+  const sameDrop = { type: 'drop', dataTransfer: { types: ['text/plain'] } };
+  cards[0].dispatchEvent(sameDrop);
+  assert.equal(Boolean(sameDrop.defaultPrevented), false);
+  assert.equal(reorderCalls.length, 0);
+
+  const fileOver = { type: 'dragover', dataTransfer: { types: ['Files'], dropEffect: '' } };
+  cards[2].dispatchEvent(fileOver);
+  assert.equal(Boolean(fileOver.defaultPrevented), false);
+  assert.equal(cards[2].classList.contains('is-drag-over'), false);
+
+  const fileDrop = { type: 'drop', dataTransfer: { types: ['Files'] } };
+  cards[2].dispatchEvent(fileDrop);
+  assert.equal(Boolean(fileDrop.defaultPrevented), false);
+  assert.equal(reorderCalls.length, 0);
+
+  // 3. 合法 dragover -> dragleave -> dragover -> drop 触发 store.reorderItems 并刷新 DOM 顺序
+  const validOver = { type: 'dragover', dataTransfer: { types: ['text/plain'], dropEffect: '' } };
+  cards[2].dispatchEvent(validOver);
+  assert.equal(validOver.defaultPrevented, true);
+  assert.equal(validOver.dataTransfer.dropEffect, 'move');
+  assert.equal(cards[2].classList.contains('is-drag-over'), true);
+
+  cards[2].dispatchEvent({ type: 'dragleave' });
+  assert.equal(cards[2].classList.contains('is-drag-over'), false);
+
+  cards[2].dispatchEvent({ type: 'dragover', dataTransfer: { types: ['text/plain'], dropEffect: '' } });
+  assert.equal(cards[2].classList.contains('is-drag-over'), true);
+
+  const validDrop = { type: 'drop', dataTransfer: { types: ['text/plain'] } };
+  cards[2].dispatchEvent(validDrop);
+  assert.equal(validDrop.defaultPrevented, true);
+  assert.equal(validDrop.propagationStopped, true);
+  assert.equal(cards[2].classList.contains('is-drag-over'), false);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(reorderCalls, [[id0, id2]]);
+
+  cards = container.querySelectorAll('.ql-card');
+  assert.deepEqual(
+    cards.map((c) => c.querySelector('.ql-card-name').textContent),
+    ['Beta', 'Gamma', 'Alpha']
+  );
+
+  // 4. dragend 清除源卡片的 is-dragging 与目标卡片遗留的 is-drag-over
+  cards[0].dispatchEvent({ type: 'dragstart', dataTransfer: { effectAllowed: '', setData() {} } });
+  cards[1].dispatchEvent({ type: 'dragover', dataTransfer: { types: ['text/plain'], dropEffect: '' } });
+  assert.equal(cards[0].classList.contains('is-dragging'), true);
+  assert.equal(cards[1].classList.contains('is-drag-over'), true);
+
+  cards[0].dispatchEvent({ type: 'dragend' });
+  assert.equal(cards[0].classList.contains('is-dragging'), false);
+  assert.equal(cards[1].classList.contains('is-drag-over'), false);
+
+  // 5. 搜索筛选生效时（即使匹配多项），canDragSort 为 false，卡片不再绑定拖拽监听
+  const searchInput = container.querySelector('.ql-input');
+  searchInput.value = 'a';
+  searchInput.dispatchEvent({ type: 'input' });
+
+  const filteredCards = container.querySelectorAll('.ql-card');
+  assert.ok(filteredCards.length >= 2, '搜索 "a" 应至少匹配 2 个卡片以验证非单项禁用拖拽');
+  for (const card of filteredCards) {
+    assert.notEqual(card.draggable, true);
+    assert.equal(card.getAttribute('data-item-id'), null);
+  }
+  filteredCards[0].dispatchEvent({ type: 'dragstart', dataTransfer: { effectAllowed: '', setData() {} } });
+  assert.equal(filteredCards[0].classList.contains('is-dragging'), false);
+
+  api.destroy();
 });
