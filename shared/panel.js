@@ -59,23 +59,24 @@
     }
   }
 
-  function supportsOptionalFaviconSetting(runtime, permissionsApi) {
-    const rt =
-      runtime !== undefined
-        ? runtime
-        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+  function hasDirectFaviconPermissionApi(permissionsApi) {
     const perms =
       permissionsApi !== undefined
         ? permissionsApi
         : (global.chrome && global.chrome.permissions) || null;
-    if (!getFaviconManifestCapability(rt).optional) {
-      return false;
-    }
     return Boolean(
       perms &&
         typeof perms.contains === 'function' &&
         typeof perms.request === 'function'
     );
+  }
+
+  function supportsOptionalFaviconSetting(runtime) {
+    const rt =
+      runtime !== undefined
+        ? runtime
+        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+    return getFaviconManifestCapability(rt).optional;
   }
 
   function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
@@ -607,6 +608,32 @@
         return true;
       }
       return false;
+    }
+
+    function openSettingsTabViaBackground(targetView) {
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.runtime || typeof global.chrome.runtime.sendMessage !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.runtime.sendMessage(
+            {
+              type: 'QLDOCK_OPEN_SETTINGS_TAB',
+              view: targetView || 'settings'
+            },
+            (resp) => {
+              if (global.chrome.runtime && global.chrome.runtime.lastError) {
+                resolve(false);
+                return;
+              }
+              resolve(Boolean(resp && resp.ok));
+            }
+          );
+        } catch (_) {
+          resolve(false);
+        }
+      });
     }
 
     function triggerFilePicker(inputEl, targetView) {
@@ -1536,7 +1563,7 @@
               value: true,
               label: '开启（自动图标）',
               title:
-                mode === 'popup' && !state.faviconGranted
+                (mode === 'popup' || mode === 'dock') && !state.faviconGranted
                   ? '将在新标签页打开以便授权网页图标权限'
                   : '使用浏览器本地缓存的网站图标（按需申请 favicon 权限）'
             }
@@ -1561,10 +1588,21 @@
               }
               return;
             }
+            if (mode === 'dock') {
+              const opened = await openSettingsTabViaBackground('settings');
+              if (!opened) {
+                showToast('无法打开设置页，请刷新当前网页或通过工具栏弹窗授权');
+              }
+              return;
+            }
             if (mode === 'popup') {
               if (openInTabForFileAction('settings')) {
                 return;
               }
+            }
+            if (!hasDirectFaviconPermissionApi()) {
+              showToast('当前环境不支持直接申请权限，请在扩展设置页中授权');
+              return;
             }
             const granted = await requestFaviconPermission();
             if (granted) {
@@ -1995,7 +2033,7 @@
         state.items = data.items;
         state.settings = data.settings;
         state.faviconGranted = Boolean(data.faviconGranted);
-        if (supportsOptionalFaviconSetting()) {
+        if (supportsOptionalFaviconSetting() && hasDirectFaviconPermissionApi()) {
           const liveGranted = await queryFaviconPermission();
           state.faviconGranted = liveGranted;
           if (liveGranted !== Boolean(data.faviconGranted)) {
