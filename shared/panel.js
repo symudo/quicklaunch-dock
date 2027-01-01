@@ -327,6 +327,39 @@
       }
     }
 
+    function mountToast(body) {
+      toastEl = createToastEl();
+      body.appendChild(toastEl);
+      renderToastOnly();
+    }
+
+    function returnToList(options) {
+      const cfg = options || {};
+      state.view = 'list';
+      state.editingId = null;
+      state.confirmDelete = false;
+      state.regDraft = null;
+      if (cfg.resetActiveIndex) {
+        state.activeIndex = 0;
+      }
+      if (cfg.toast) {
+        showToast(cfg.toast);
+      }
+      render();
+      if (cfg.focus) {
+        focusPrimary();
+      }
+    }
+
+    function syncLayoutButton(btn) {
+      if (!btn) return;
+      const isGrid = state.settings.layout === 'grid';
+      const layoutLabel = isGrid ? '切换为列表视图' : '切换为网格视图';
+      btn.textContent = isGrid ? '☰' : '⊞';
+      btn.title = layoutLabel;
+      btn.setAttribute('aria-label', layoutLabel);
+    }
+
     function triggerDirectProtocolInPage(url) {
       const a = document.createElement('a');
       a.href = url;
@@ -410,23 +443,13 @@
         backBtn.title = '返回';
         backBtn.setAttribute('aria-label', '返回');
         backBtn.addEventListener('click', () => {
-          state.view = 'list';
-          state.editingId = null;
-          state.confirmDelete = false;
-          state.regDraft = null;
-          render();
+          returnToList();
         });
         actions.appendChild(backBtn);
       } else {
-        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
-        const layoutBtn = el(
-          'button',
-          'ql-icon-btn',
-          state.settings.layout === 'grid' ? '☰' : '⊞'
-        );
+        const layoutBtn = el('button', 'ql-icon-btn');
         layoutBtn.type = 'button';
-        layoutBtn.title = layoutLabel;
-        layoutBtn.setAttribute('aria-label', layoutLabel);
+        syncLayoutButton(layoutBtn);
         layoutBtn.addEventListener('click', () => {
           runSafe(async () => {
             const nextLayout = state.settings.layout === 'grid' ? 'list' : 'grid';
@@ -647,12 +670,45 @@
       renderItemsContainer(itemsHost);
       body.appendChild(itemsHost);
 
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
 
       frag.appendChild(body);
       return frag;
+    }
+
+    function renderShortcutItems(filtered, canDragSort, containerClass, prefix, buildLabelNode) {
+      const wrapper = el('div', containerClass);
+      filtered.forEach((item, idx) => {
+        const isActive = idx === state.activeIndex;
+        const itemEl = el('div', prefix + (isActive ? ' is-active' : ''));
+        if (canDragSort) bindDragSort(itemEl, item.id);
+
+        const launchBtn = el('button', prefix + '-launch');
+        launchBtn.type = 'button';
+        launchBtn.title = item.name + '\n' + item.url;
+        if (isActive) launchBtn.setAttribute('aria-current', 'true');
+        launchBtn.addEventListener('click', () => handleLaunch(item));
+
+        launchBtn.appendChild(createAvatarNode(item, protocol));
+        launchBtn.appendChild(buildLabelNode(item));
+        itemEl.appendChild(launchBtn);
+
+        const editBtn = el('button', prefix + '-edit', '✎');
+        editBtn.type = 'button';
+        editBtn.title = '编辑 ' + item.name;
+        editBtn.setAttribute('aria-label', '编辑 ' + item.name);
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.view = 'form';
+          state.editingId = item.id;
+          state.confirmDelete = false;
+          render();
+        });
+        itemEl.appendChild(editBtn);
+
+        wrapper.appendChild(itemEl);
+      });
+      return wrapper;
     }
 
     function renderItemsContainer(host) {
@@ -717,77 +773,23 @@
         state.activeIndex = filtered.length - 1;
       }
 
-      if (state.settings.layout === 'list') {
-        const list = el('div', 'ql-list');
-        filtered.forEach((item, idx) => {
-          const isActive = idx === state.activeIndex;
-          const row = el('div', 'ql-row' + (isActive ? ' is-active' : ''));
-          if (canDragSort) bindDragSort(row, item.id);
-
-          const launchBtn = el('button', 'ql-row-launch');
-          launchBtn.type = 'button';
-          launchBtn.title = item.name + '\n' + item.url;
-          if (isActive) launchBtn.setAttribute('aria-current', 'true');
-          launchBtn.addEventListener('click', () => handleLaunch(item));
-
-          launchBtn.appendChild(createAvatarNode(item, protocol));
-
-          const info = el('span', 'ql-row-info');
-          info.appendChild(el('span', 'ql-row-name', item.name));
-          info.appendChild(el('span', 'ql-row-url', item.url));
-          launchBtn.appendChild(info);
-          row.appendChild(launchBtn);
-
-          const editBtn = el('button', 'ql-row-edit', '✎');
-          editBtn.type = 'button';
-          editBtn.title = '编辑 ' + item.name;
-          editBtn.setAttribute('aria-label', '编辑 ' + item.name);
-          editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            state.view = 'form';
-            state.editingId = item.id;
-            state.confirmDelete = false;
-            render();
-          });
-          row.appendChild(editBtn);
-
-          list.appendChild(row);
-        });
-        host.appendChild(list);
-      } else {
-        const grid = el('div', 'ql-grid');
-        filtered.forEach((item, idx) => {
-          const isActive = idx === state.activeIndex;
-          const card = el('div', 'ql-card' + (isActive ? ' is-active' : ''));
-          if (canDragSort) bindDragSort(card, item.id);
-
-          const launchBtn = el('button', 'ql-card-launch');
-          launchBtn.type = 'button';
-          launchBtn.title = item.name + '\n' + item.url;
-          if (isActive) launchBtn.setAttribute('aria-current', 'true');
-          launchBtn.addEventListener('click', () => handleLaunch(item));
-
-          launchBtn.appendChild(createAvatarNode(item, protocol));
-          launchBtn.appendChild(el('span', 'ql-card-name', item.name));
-          card.appendChild(launchBtn);
-
-          const editBtn = el('button', 'ql-card-edit', '✎');
-          editBtn.type = 'button';
-          editBtn.title = '编辑 ' + item.name;
-          editBtn.setAttribute('aria-label', '编辑 ' + item.name);
-          editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            state.view = 'form';
-            state.editingId = item.id;
-            state.confirmDelete = false;
-            render();
-          });
-          card.appendChild(editBtn);
-
-          grid.appendChild(card);
-        });
-        host.appendChild(grid);
-      }
+      const isList = state.settings.layout === 'list';
+      host.appendChild(
+        renderShortcutItems(
+          filtered,
+          canDragSort,
+          isList ? 'ql-list' : 'ql-grid',
+          isList ? 'ql-row' : 'ql-card',
+          isList
+            ? (item) => {
+                const info = el('span', 'ql-row-info');
+                info.appendChild(el('span', 'ql-row-name', item.name));
+                info.appendChild(el('span', 'ql-row-url', item.url));
+                return info;
+              }
+            : (item) => el('span', 'ql-card-name', item.name)
+        )
+      );
     }
 
     function renderFormView() {
@@ -991,31 +993,24 @@
       const rightGroup = el('div', 'ql-form-footer-group');
 
       if (existing) {
-        const upBtn = el('button', 'ql-btn is-sm', '↑');
-        upBtn.type = 'button';
-        upBtn.title = '前移一位';
-        upBtn.setAttribute('aria-label', '前移一位');
-        upBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const oldIdx = state.items.findIndex((x) => x.id === existing.id);
-            state.items = await store.moveItem(existing.id, -1);
-            const newIdx = state.items.findIndex((x) => x.id === existing.id);
-            showToast(newIdx === oldIdx ? '已在最前位置' : '已前移一位');
+        function createMoveButton(symbol, label, delta, boundaryMsg, movedMsg) {
+          const btn = el('button', 'ql-btn is-sm', symbol);
+          btn.type = 'button';
+          btn.title = label;
+          btn.setAttribute('aria-label', label);
+          btn.addEventListener('click', () => {
+            runSafe(async () => {
+              const oldIdx = state.items.findIndex((x) => x.id === existing.id);
+              state.items = await store.moveItem(existing.id, delta);
+              const newIdx = state.items.findIndex((x) => x.id === existing.id);
+              showToast(newIdx === oldIdx ? boundaryMsg : movedMsg);
+            });
           });
-        });
+          return btn;
+        }
 
-        const downBtn = el('button', 'ql-btn is-sm', '↓');
-        downBtn.type = 'button';
-        downBtn.title = '后移一位';
-        downBtn.setAttribute('aria-label', '后移一位');
-        downBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const oldIdx = state.items.findIndex((x) => x.id === existing.id);
-            state.items = await store.moveItem(existing.id, 1);
-            const newIdx = state.items.findIndex((x) => x.id === existing.id);
-            showToast(newIdx === oldIdx ? '已在最后位置' : '已后移一位');
-          });
-        });
+        const upBtn = createMoveButton('↑', '前移一位', -1, '已在最前位置', '已前移一位');
+        const downBtn = createMoveButton('↓', '后移一位', 1, '已在最后位置', '已后移一位');
 
         const delBtn = el('button', 'ql-btn is-sm is-danger', state.confirmDelete ? '确认删除' : '删除');
         delBtn.type = 'button';
@@ -1028,11 +1023,7 @@
           runSafe(async () => {
             state.items = await store.removeItem(existing.id);
             clearStaleSearch();
-            state.view = 'list';
-            state.editingId = null;
-            state.confirmDelete = false;
-            showToast('已删除');
-            render();
+            returnToList({ toast: '已删除' });
           });
         });
 
@@ -1044,10 +1035,7 @@
       const cancelBtn = el('button', 'ql-btn', '取消');
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', () => {
-        state.view = 'list';
-        state.editingId = null;
-        state.confirmDelete = false;
-        render();
+        returnToList();
       });
 
       const saveBtn = el('button', 'ql-btn is-primary', '保存');
@@ -1094,20 +1082,18 @@
             iconType: formState.iconType,
             iconValue: activeIconValue
           };
+          let toastMsg;
           if (existing) {
             const res = await store.updateItem(existing.id, payload);
             state.items = res.items;
             clearStaleSearch();
-            showToast('已更新 ' + name);
+            toastMsg = '已更新 ' + name;
           } else {
             const res = await store.addItem(payload);
             state.items = res.items;
-            showToast('已添加 ' + name);
+            toastMsg = '已添加 ' + name;
           }
-          state.view = 'list';
-          state.editingId = null;
-          state.confirmDelete = false;
-          render();
+          returnToList({ toast: toastMsg });
         } catch (err) {
           errorText.textContent = err.message || '保存失败';
           errorText.classList.remove('ql-hidden');
@@ -1115,9 +1101,7 @@
       });
 
       body.appendChild(form);
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
 
       setTimeout(() => nameInput.focus(), 20);
       return body;
@@ -1145,6 +1129,14 @@
         wrap.appendChild(field);
       }
 
+      function createSettingSaver(key) {
+        return async (val) => {
+          state.settings = await store.saveSettings({ [key]: val });
+          notifySettings();
+          render();
+        };
+      }
+
       addSegField(
         '边缘停靠位置（也可直接上下拖动拉手）',
         [
@@ -1152,11 +1144,7 @@
           { value: 'left', label: '靠左边缘' }
         ],
         state.settings.side,
-        async (val) => {
-          state.settings = await store.saveSettings({ side: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('side'),
         true
       );
 
@@ -1167,11 +1155,7 @@
           { value: false, label: '仅点击展开' }
         ],
         state.settings.hoverOpen,
-        async (val) => {
-          state.settings = await store.saveSettings({ hoverOpen: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('hoverOpen'),
         true
       );
 
@@ -1183,11 +1167,7 @@
           { value: 'dark', label: '深色' }
         ],
         state.settings.theme,
-        async (val) => {
-          state.settings = await store.saveSettings({ theme: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('theme'),
         false
       );
 
@@ -1198,11 +1178,7 @@
           { value: 'relay', label: '同源中转（自动返回）' }
         ],
         state.settings.launchMode,
-        async (val) => {
-          state.settings = await store.saveSettings({ launchMode: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('launchMode'),
         true
       );
 
@@ -1370,9 +1346,7 @@
       wrap.appendChild(tip);
 
       body.appendChild(wrap);
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
       return body;
     }
 
@@ -1488,9 +1462,7 @@
       const cancelBtn = el('button', 'ql-btn', '取消');
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', () => {
-        state.regDraft = null;
-        state.view = 'list';
-        render();
+        returnToList();
       });
 
       submitBtn = el('button', 'ql-btn is-primary', '导入所选');
@@ -1519,10 +1491,7 @@
         runSafe(async () => {
           const res = await store.addItemsBatch(chosen);
           state.items = res.items;
-          state.regDraft = null;
-          state.view = 'list';
-          showToast(`已从 .reg 导入 ${res.added.length} 个快捷方式`);
-          render();
+          returnToList({ toast: `已从 .reg 导入 ${res.added.length} 个快捷方式` });
         });
       });
 
@@ -1533,9 +1502,7 @@
       wrap.appendChild(footer);
 
       body.appendChild(wrap);
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
       return body;
     }
 
@@ -1562,12 +1529,7 @@
         render();
         return;
       }
-      if (layoutBtnRef) {
-        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
-        layoutBtnRef.textContent = state.settings.layout === 'grid' ? '☰' : '⊞';
-        layoutBtnRef.title = layoutLabel;
-        layoutBtnRef.setAttribute('aria-label', layoutLabel);
-      }
+      syncLayoutButton(layoutBtnRef);
       renderItemsContainer(itemsHostRef);
     }
 
@@ -1592,13 +1554,7 @@
 
     function handleEscape() {
       if (state.view !== 'list') {
-        state.view = 'list';
-        state.editingId = null;
-        state.confirmDelete = false;
-        state.regDraft = null;
-        state.activeIndex = 0;
-        render();
-        focusPrimary();
+        returnToList({ resetActiveIndex: true, focus: true });
         return true;
       }
       if (state.search.trim()) {
