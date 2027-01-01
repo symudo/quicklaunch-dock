@@ -522,6 +522,37 @@
     });
   }
 
+  function openTabView(view) {
+    return new Promise((resolve, reject) => {
+      try {
+        if (!global.chrome || !global.chrome.runtime || !global.chrome.runtime.sendMessage) {
+          reject(new Error('扩展通信不可用，请刷新当前网页后重试'));
+          return;
+        }
+        global.chrome.runtime.sendMessage(
+          {
+            type: 'QLDOCK_OPEN_TAB_VIEW',
+            view: typeof view === 'string' && view ? view : 'bookmark-import'
+          },
+          (resp) => {
+            const err = global.chrome.runtime && global.chrome.runtime.lastError;
+            if (err) {
+              reject(formatRuntimeError(err));
+              return;
+            }
+            if (resp && resp.ok) {
+              resolve(resp);
+            } else {
+              reject(new Error((resp && resp.error) || '打开管理页面失败'));
+            }
+          }
+        );
+      } catch (e) {
+        reject(formatRuntimeError(e));
+      }
+    });
+  }
+
   const api = {
     STORAGE_KEY_ITEMS,
     STORAGE_KEY_SETTINGS,
@@ -555,7 +586,8 @@
     importFromJson,
     onChange,
     onSettingsChange,
-    openLink
+    openLink,
+    openTabView
   };
 
   global.QLDock = global.QLDock || {};

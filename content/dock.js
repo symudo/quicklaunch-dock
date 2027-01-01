@@ -325,6 +325,12 @@
     panelApi = mountPanel(drawer, {
       mode: 'dock',
       currentHostname,
+      getCurrentPage() {
+        return {
+          title: typeof document.title === 'string' ? document.title : '',
+          url: (window.location && window.location.href) || ''
+        };
+      },
       onLockChange(locked) {
         isLocked = locked;
         if (locked) {

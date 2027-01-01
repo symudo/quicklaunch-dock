@@ -78,6 +78,98 @@
     );
   }
 
+  function getBookmarkManifestCapability(rt) {
+    if (!rt || typeof rt.getManifest !== 'function') {
+      return { required: false, optional: false };
+    }
+    try {
+      const manifest = rt.getManifest();
+      if (!manifest) {
+        return { required: false, optional: false };
+      }
+      const perms = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+      const optPerms = Array.isArray(manifest.optional_permissions) ? manifest.optional_permissions : [];
+      return {
+        required: perms.includes('bookmarks'),
+        optional: optPerms.includes('bookmarks')
+      };
+    } catch (_) {
+      return { required: false, optional: false };
+    }
+  }
+
+  function supportsBookmarkImport(runtime) {
+    const rt =
+      runtime !== undefined
+        ? runtime
+        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+    const cap = getBookmarkManifestCapability(rt);
+    return Boolean(cap.required || cap.optional);
+  }
+
+  function resolveCurrentPageCapture(rawPage, protocol) {
+    if (!rawPage || typeof rawPage !== 'object') return null;
+    if (!protocol || typeof protocol.validateUrl !== 'function') return null;
+    const check = protocol.validateUrl(rawPage.url);
+    if (!check.valid || check.kind !== 'web') return null;
+    let hostname = '';
+    try {
+      hostname = new URL(check.url).hostname || '';
+    } catch (_) {
+      return null;
+    }
+    const rawTitle = typeof rawPage.title === 'string' ? rawPage.title.trim() : '';
+    const name = (rawTitle || hostname).slice(0, 40);
+    if (!name) return null;
+    return {
+      name,
+      url: check.url,
+      hostname
+    };
+  }
+
+  function flattenBookmarkTree(treeNodes, protocol) {
+    const entries = [];
+    const folderCounts = new Map();
+    let skippedCount = 0;
+
+    if (!Array.isArray(treeNodes) || !protocol || typeof protocol.validateUrl !== 'function') {
+      return { entries, folders: [], skippedCount };
+    }
+
+    function walk(nodes, folderPath) {
+      if (!Array.isArray(nodes)) return;
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue;
+        if (node.type === 'separator') continue;
+        if (Array.isArray(node.children)) {
+          const title = typeof node.title === 'string' ? node.title.trim() : '';
+          const nextPath = title ? folderPath.concat([title]) : folderPath;
+          walk(node.children, nextPath);
+          continue;
+        }
+        if (typeof node.url !== 'string' || !node.url.trim()) continue;
+        const captured = resolveCurrentPageCapture({ title: node.title, url: node.url }, protocol);
+        if (!captured) {
+          skippedCount += 1;
+          continue;
+        }
+        const folder = folderPath.length > 0 ? folderPath.join(' / ') : '未分类';
+        entries.push({
+          name: captured.name,
+          url: captured.url,
+          folder
+        });
+        folderCounts.set(folder, (folderCounts.get(folder) || 0) + 1);
+      }
+    }
+
+    walk(treeNodes, []);
+
+    const folders = Array.from(folderCounts.entries()).map(([name, count]) => ({ name, count }));
+    return { entries, folders, skippedCount };
+  }
+
   function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
     if (!protocol || typeof protocol.validateUrl !== 'function') {
       return null;
@@ -382,16 +474,26 @@
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
     const currentHostname = typeof opts.currentHostname === 'string' ? opts.currentHostname.trim() : '';
+    const hasPageProvider = typeof opts.getCurrentPage === 'function';
     const store = global.QLDock.store;
     const protocol = global.QLDock.protocol;
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
+    const UNSUPPORTED_PAGE_TIP = '当前页面不是可保存的 http/https 网页';
+
+    const initialView =
+      opts.initialView === 'settings' ||
+      opts.initialView === 'form' ||
+      opts.initialView === 'bookmark-import'
+        ? opts.initialView
+        : 'list';
 
     let state = {
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       faviconGranted: false,
-      view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
+      currentPage: null,
+      view: initialView,
       editingId: null,
       confirmDelete: false,
       search: '',
@@ -400,6 +502,7 @@
       filePicking: false,
       searchFocused: false,
       regDraft: null, // { skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
+      bookmarkDraft: null, // { needsPermission, loading, entries, folders, folderFilter, search, skippedCount }
       toast: ''
     };
 
@@ -540,6 +643,213 @@
 
     function openRegImporter(fallbackTabView) {
       triggerFilePicker(regFileInput, fallbackTabView || 'settings');
+    }
+
+    function hasDuplicateUrl(url) {
+      const lower = typeof url === 'string' ? url.trim().toLowerCase() : '';
+      if (!lower) return false;
+      return state.items.some((x) => x.url.toLowerCase() === lower);
+    }
+
+    function getCurrentPageSnapshot() {
+      if (!hasPageProvider) return null;
+      if (mode === 'dock') {
+        try {
+          const raw = opts.getCurrentPage();
+          if (raw && typeof raw.then !== 'function') {
+            state.currentPage = resolveCurrentPageCapture(raw, protocol);
+          }
+        } catch (_) {
+          state.currentPage = null;
+        }
+      }
+      return state.currentPage;
+    }
+
+    async function resolveLiveCurrentPage() {
+      if (!hasPageProvider) return null;
+      try {
+        const raw = await Promise.resolve(opts.getCurrentPage());
+        const resolved = resolveCurrentPageCapture(raw, protocol);
+        state.currentPage = resolved;
+        return resolved;
+      } catch (_) {
+        state.currentPage = null;
+        return null;
+      }
+    }
+
+    async function handleSaveCurrentPage() {
+      const page = await resolveLiveCurrentPage();
+      if (!page) {
+        showToast(UNSUPPORTED_PAGE_TIP);
+        return;
+      }
+      if (hasDuplicateUrl(page.url)) {
+        showToast('当前网页已在快捷列表中');
+        return;
+      }
+      const res = await store.addItem({
+        name: page.name,
+        url: page.url,
+        iconType: 'auto',
+        iconValue: ''
+      });
+      state.items = res.items;
+      showToast('已保存当前页：' + page.name);
+      render();
+    }
+
+    function queryBookmarksPermission() {
+      if (mode === 'dock') return Promise.resolve(false);
+      const rt = (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+      if (getBookmarkManifestCapability(rt).required) {
+        return Promise.resolve(true);
+      }
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.permissions || typeof global.chrome.permissions.contains !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.permissions.contains({ permissions: ['bookmarks'] }, (granted) => {
+            if (global.chrome.runtime && global.chrome.runtime.lastError) {
+              resolve(false);
+              return;
+            }
+            resolve(Boolean(granted));
+          });
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    function requestBookmarksPermission() {
+      if (mode === 'dock') return Promise.resolve(false);
+      const rt = (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+      if (getBookmarkManifestCapability(rt).required) {
+        return Promise.resolve(true);
+      }
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.permissions || typeof global.chrome.permissions.request !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.permissions.request({ permissions: ['bookmarks'] }, (granted) => {
+            if (global.chrome.runtime && global.chrome.runtime.lastError) {
+              resolve(false);
+              return;
+            }
+            resolve(Boolean(granted));
+          });
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    function readBookmarksTree() {
+      if (mode === 'dock') {
+        return Promise.reject(new Error('无法在网页脚本中直接读取书签'));
+      }
+      return new Promise((resolve, reject) => {
+        try {
+          if (!global.chrome || !global.chrome.bookmarks || typeof global.chrome.bookmarks.getTree !== 'function') {
+            reject(new Error('当前浏览器书签接口不可用'));
+            return;
+          }
+          global.chrome.bookmarks.getTree((tree) => {
+            const err = global.chrome.runtime && global.chrome.runtime.lastError;
+            if (err) {
+              reject(new Error(err.message || '读取书签失败'));
+              return;
+            }
+            resolve(Array.isArray(tree) ? tree : []);
+          });
+        } catch (e) {
+          reject(e instanceof Error ? e : new Error('读取书签失败'));
+        }
+      });
+    }
+
+    function createEmptyBookmarkDraft(needsPermission) {
+      return {
+        needsPermission: Boolean(needsPermission),
+        loading: false,
+        entries: [],
+        folders: [],
+        folderFilter: '',
+        search: '',
+        skippedCount: 0
+      };
+    }
+
+    async function loadBookmarkDraft() {
+      state.bookmarkDraft = Object.assign(createEmptyBookmarkDraft(false), { loading: true });
+      render();
+      try {
+        const tree = await readBookmarksTree();
+        const parsed = flattenBookmarkTree(tree, protocol);
+        const existingUrls = new Set(state.items.map((x) => x.url.toLowerCase()));
+        const entries = parsed.entries.map((entry) => {
+          const exists = existingUrls.has(entry.url.toLowerCase());
+          return {
+            selected: !exists,
+            name: entry.name,
+            url: entry.url,
+            folder: entry.folder,
+            exists
+          };
+        });
+        state.bookmarkDraft = {
+          needsPermission: false,
+          loading: false,
+          entries,
+          folders: parsed.folders,
+          folderFilter: '',
+          search: '',
+          skippedCount: parsed.skippedCount
+        };
+        render();
+      } catch (err) {
+        state.bookmarkDraft = createEmptyBookmarkDraft(true);
+        render();
+        showToast('读取书签失败：' + ((err && err.message) || '未知错误'));
+      }
+    }
+
+    async function requestAndLoadBookmarks() {
+      const granted = await requestBookmarksPermission();
+      if (!granted) {
+        state.bookmarkDraft = createEmptyBookmarkDraft(true);
+        render();
+        showToast('未授予书签权限，无法读取浏览器书签');
+        return;
+      }
+      await loadBookmarkDraft();
+    }
+
+    function openBookmarkImporter() {
+      if (!supportsBookmarkImport()) {
+        showToast('当前浏览器不支持导入书签');
+        return;
+      }
+      if (mode === 'dock') {
+        runSafe(async () => {
+          await store.openTabView('bookmark-import');
+        });
+        return;
+      }
+      if (mode === 'popup') {
+        if (openInTabForFileAction('bookmark-import')) {
+          return;
+        }
+      }
+      state.view = 'bookmark-import';
+      state.bookmarkDraft = createEmptyBookmarkDraft(true);
+      runSafe(() => requestAndLoadBookmarks());
     }
 
     async function runSafe(fn) {
@@ -697,6 +1007,7 @@
       state.editingId = null;
       state.confirmDelete = false;
       state.regDraft = null;
+      state.bookmarkDraft = null;
       if (cfg.resetActiveIndex) {
         state.activeIndex = 0;
       }
@@ -788,6 +1099,8 @@
           ? '面板设置'
           : state.view === 'reg-import'
           ? '从 .reg 批量导入'
+          : state.view === 'bookmark-import'
+          ? '导入浏览器书签'
           : 'QuickLaunch';
       brand.appendChild(dot);
       brand.appendChild(el('span', '', titleText));
@@ -831,6 +1144,21 @@
             render();
           });
           actions.appendChild(pinBtn);
+        }
+
+        if (hasPageProvider) {
+          const pageSnap = getCurrentPageSnapshot();
+          const captureBtn = el('button', 'ql-icon-btn', '🔖');
+          captureBtn.type = 'button';
+          captureBtn.setAttribute('data-action', 'capture-current-page');
+          const captureLabel = pageSnap ? '保存当前页' : UNSUPPORTED_PAGE_TIP;
+          captureBtn.title = captureLabel;
+          captureBtn.setAttribute('aria-label', captureLabel);
+          captureBtn.disabled = !pageSnap;
+          captureBtn.addEventListener('click', () => {
+            runSafe(() => handleSaveCurrentPage());
+          });
+          actions.appendChild(captureBtn);
         }
 
         const settingsBtn = el('button', 'ql-icon-btn', '⚙');
@@ -1102,6 +1430,28 @@
           });
         });
         btns.appendChild(addBtn);
+        if (hasPageProvider) {
+          const pageSnap = getCurrentPageSnapshot();
+          const savePageBtn = el('button', 'ql-btn', '保存当前页');
+          savePageBtn.type = 'button';
+          savePageBtn.setAttribute('data-action', 'capture-current-page');
+          savePageBtn.title = pageSnap ? '一键将当前网页保存到快捷启动栏' : UNSUPPORTED_PAGE_TIP;
+          savePageBtn.disabled = !pageSnap;
+          savePageBtn.addEventListener('click', () => {
+            runSafe(() => handleSaveCurrentPage());
+          });
+          btns.appendChild(savePageBtn);
+        }
+        if (supportsBookmarkImport()) {
+          const bookmarkBtn = el('button', 'ql-btn', '导入书签');
+          bookmarkBtn.type = 'button';
+          bookmarkBtn.setAttribute('data-action', 'open-bookmark-import');
+          bookmarkBtn.title = '按需授权并从浏览器书签批量导入网页链接';
+          bookmarkBtn.addEventListener('click', () => {
+            openBookmarkImporter();
+          });
+          btns.appendChild(bookmarkBtn);
+        }
         btns.appendChild(regBtn);
         btns.appendChild(sampleBtn);
         empty.appendChild(btns);
@@ -1166,15 +1516,38 @@
       const body = el('div', 'ql-body');
       const form = el('form', 'ql-form');
 
+      let fillCurrentPageBtn = null;
+
       if (!existing) {
         const regBanner = el('div', 'ql-form-banner');
-        regBanner.appendChild(el('span', '', '有导出的 .reg 注册表文件？可一键识别批量导入'));
+        regBanner.appendChild(el('span', '', '快速填入当前页，或批量导入书签 / .reg'));
+        const bannerActions = el('div', 'ql-form-banner-actions');
+        if (hasPageProvider) {
+          const pageSnap = getCurrentPageSnapshot();
+          fillCurrentPageBtn = el('button', 'ql-btn is-sm', '填入当前页');
+          fillCurrentPageBtn.type = 'button';
+          fillCurrentPageBtn.setAttribute('data-action', 'fill-current-page');
+          fillCurrentPageBtn.title = pageSnap ? '自动填入当前网页的标题和网址' : UNSUPPORTED_PAGE_TIP;
+          fillCurrentPageBtn.disabled = !pageSnap;
+          bannerActions.appendChild(fillCurrentPageBtn);
+        }
+        if (supportsBookmarkImport()) {
+          const bookmarkBtn = el('button', 'ql-btn is-sm', '导入书签');
+          bookmarkBtn.type = 'button';
+          bookmarkBtn.setAttribute('data-action', 'open-bookmark-import');
+          bookmarkBtn.title = '按需授权并从浏览器书签批量导入';
+          bookmarkBtn.addEventListener('click', () => {
+            openBookmarkImporter();
+          });
+          bannerActions.appendChild(bookmarkBtn);
+        }
         const regBtn = el('button', 'ql-btn is-sm', '导入 .reg');
         regBtn.type = 'button';
         regBtn.addEventListener('click', () => {
           openRegImporter('form');
         });
-        regBanner.appendChild(regBtn);
+        bannerActions.appendChild(regBtn);
+        regBanner.appendChild(bannerActions);
         form.appendChild(regBanner);
       }
 
@@ -1215,21 +1588,49 @@
         const v = urlInput.value.trim();
         if (!v) {
           schemeTag.classList.add('ql-hidden');
+          schemeTag.classList.remove('is-error', 'is-warn');
           errorText.classList.add('ql-hidden');
           return;
         }
         const check = protocol.validateUrl(v);
         if (check.valid) {
-          schemeTag.classList.remove('ql-hidden', 'is-error');
-          schemeTag.textContent = check.kind === 'custom' ? `自定义协议 ${check.scheme}://` : '网页链接';
+          schemeTag.classList.remove('ql-hidden', 'is-error', 'is-warn');
+          if (!existing && hasDuplicateUrl(check.url)) {
+            schemeTag.classList.add('is-warn');
+            schemeTag.textContent = '已存在相同链接';
+          } else {
+            schemeTag.textContent = check.kind === 'custom' ? `自定义协议 ${check.scheme}://` : '网页链接';
+          }
           errorText.classList.add('ql-hidden');
         } else {
-          schemeTag.classList.remove('ql-hidden');
+          schemeTag.classList.remove('ql-hidden', 'is-warn');
           schemeTag.classList.add('is-error');
           schemeTag.textContent = '格式有误';
           errorText.textContent = check.reason;
           errorText.classList.remove('ql-hidden');
         }
+      }
+
+      if (fillCurrentPageBtn) {
+        fillCurrentPageBtn.addEventListener('click', () => {
+          runSafe(async () => {
+            const page = await resolveLiveCurrentPage();
+            if (!page) {
+              showToast(UNSUPPORTED_PAGE_TIP);
+              return;
+            }
+            formState.name = page.name;
+            formState.url = page.url;
+            nameInput.value = page.name;
+            urlInput.value = page.url;
+            updateUrlBadge();
+            if (hasDuplicateUrl(page.url)) {
+              showToast('当前列表已有此链接，可确认或修改后保存');
+            } else {
+              showToast('已填入当前页标题与链接');
+            }
+          });
+        });
       }
 
       urlInput.addEventListener('input', (e) => {
@@ -1746,6 +2147,19 @@
       });
 
       btnRow.appendChild(importRegBtn);
+      if (supportsBookmarkImport()) {
+        const importBookmarksBtn = el('button', 'ql-btn is-sm', '导入书签');
+        importBookmarksBtn.type = 'button';
+        importBookmarksBtn.setAttribute('data-action', 'open-bookmark-import');
+        importBookmarksBtn.title =
+          mode === 'tab'
+            ? '按需授权读取浏览器书签并筛选导入'
+            : '将在新标签页打开以便授权并导入浏览器书签';
+        importBookmarksBtn.addEventListener('click', () => {
+          openBookmarkImporter();
+        });
+        btnRow.appendChild(importBookmarksBtn);
+      }
       btnRow.appendChild(exportBtn);
       btnRow.appendChild(importBtn);
       btnRow.appendChild(sampleBtn);
@@ -1921,6 +2335,285 @@
       return body;
     }
 
+    function renderBookmarkImportView() {
+      const body = el('div', 'ql-body');
+      const wrap = el('div', 'ql-form');
+      const draft = state.bookmarkDraft || createEmptyBookmarkDraft(true);
+      state.bookmarkDraft = draft;
+
+      if (draft.loading) {
+        const prompt = el('div', 'ql-bookmark-prompt');
+        prompt.appendChild(el('div', 'ql-empty-title', '正在读取浏览器书签...'));
+        wrap.appendChild(prompt);
+        body.appendChild(wrap);
+        mountToast(body);
+        return body;
+      }
+
+      if (draft.needsPermission) {
+        const prompt = el('div', 'ql-bookmark-prompt');
+        prompt.appendChild(el('div', 'ql-empty-title', '按需授权读取浏览器书签'));
+        prompt.appendChild(
+          el(
+            'div',
+            'ql-empty-desc',
+            '仅在本次导入时读取书签文件夹与 http/https 网页链接，不会修改浏览器书签，拒绝授权也不影响其他功能。'
+          )
+        );
+        const actionRow = el('div', 'ql-empty-actions');
+        const grantBtn = el('button', 'ql-btn is-primary', '授权并读取书签');
+        grantBtn.type = 'button';
+        grantBtn.setAttribute('data-action', 'request-bookmarks-permission');
+        grantBtn.addEventListener('click', () => {
+          runSafe(() => requestAndLoadBookmarks());
+        });
+        const cancelBtn = el('button', 'ql-btn', '返回');
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+          returnToList();
+        });
+        actionRow.appendChild(grantBtn);
+        actionRow.appendChild(cancelBtn);
+        prompt.appendChild(actionRow);
+        wrap.appendChild(prompt);
+        body.appendChild(wrap);
+        mountToast(body);
+        return body;
+      }
+
+      if (!Array.isArray(draft.entries) || draft.entries.length === 0) {
+        const prompt = el('div', 'ql-bookmark-prompt');
+        prompt.appendChild(el('div', 'ql-empty-title', '未找到可导入的网页书签'));
+        prompt.appendChild(
+          el('div', 'ql-empty-desc', '仅支持导入有效的 http / https 网页书签，已自动忽略文件夹、分隔线与内部协议。')
+        );
+        const actionRow = el('div', 'ql-empty-actions');
+        const reloadBtn = el('button', 'ql-btn is-primary', '重新读取');
+        reloadBtn.type = 'button';
+        reloadBtn.addEventListener('click', () => {
+          runSafe(() => loadBookmarkDraft());
+        });
+        const cancelBtn = el('button', 'ql-btn', '返回');
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+          returnToList();
+        });
+        actionRow.appendChild(reloadBtn);
+        actionRow.appendChild(cancelBtn);
+        prompt.appendChild(actionRow);
+        wrap.appendChild(prompt);
+        body.appendChild(wrap);
+        mountToast(body);
+        return body;
+      }
+
+      function getVisibleEntries() {
+        const kw = (draft.search || '').trim().toLowerCase();
+        return draft.entries.filter((entry) => {
+          if (draft.folderFilter && entry.folder !== draft.folderFilter) {
+            return false;
+          }
+          if (!kw) return true;
+          return (
+            entry.name.toLowerCase().includes(kw) ||
+            entry.url.toLowerCase().includes(kw) ||
+            entry.folder.toLowerCase().includes(kw)
+          );
+        });
+      }
+
+      const controls = el('div', 'ql-bookmark-controls');
+
+      const folderSelect = el('select', 'ql-select');
+      folderSelect.setAttribute('aria-label', '按文件夹筛选书签');
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = `全部文件夹 (${draft.entries.length})`;
+      folderSelect.appendChild(allOpt);
+      (draft.folders || []).forEach((folder) => {
+        const opt = document.createElement('option');
+        opt.value = folder.name;
+        opt.textContent = `${folder.name} (${folder.count})`;
+        folderSelect.appendChild(opt);
+      });
+      folderSelect.value = draft.folderFilter || '';
+
+      const searchInput = el('input', 'ql-input');
+      searchInput.type = 'search';
+      searchInput.placeholder = '搜索书签名称、网址或文件夹...';
+      searchInput.setAttribute('aria-label', '搜索书签');
+      searchInput.value = draft.search || '';
+
+      controls.appendChild(folderSelect);
+      controls.appendChild(searchInput);
+      wrap.appendChild(controls);
+
+      const summary = el('div', 'ql-reg-summary');
+      const summaryText = el('span', '');
+      const toggleAllBtn = el('button', 'ql-btn is-sm', '全选/反选');
+      toggleAllBtn.type = 'button';
+      summary.appendChild(summaryText);
+      summary.appendChild(toggleAllBtn);
+      wrap.appendChild(summary);
+
+      const listEl = el('div', 'ql-reg-list');
+      wrap.appendChild(listEl);
+
+      let submitBtn = null;
+
+      function updateSummaryAndSubmit() {
+        const visible = getVisibleEntries();
+        const totalSelected = draft.entries.filter((x) => x.selected).length;
+        const skippedNote = draft.skippedCount > 0 ? `，已跳过 ${draft.skippedCount} 项非网页` : '';
+        summaryText.textContent = `显示 ${visible.length} / ${draft.entries.length} 个书签（已选 ${totalSelected}${skippedNote}）`;
+        if (submitBtn) {
+          submitBtn.textContent = `导入所选 (${totalSelected})`;
+          submitBtn.disabled = totalSelected === 0;
+        }
+      }
+
+      function renderBookmarkRows() {
+        listEl.textContent = '';
+        const visible = getVisibleEntries();
+        if (visible.length === 0) {
+          const empty = el('div', 'ql-empty');
+          empty.appendChild(el('div', 'ql-empty-desc', '当前筛选条件下没有匹配的书签'));
+          listEl.appendChild(empty);
+          updateSummaryAndSubmit();
+          return;
+        }
+
+        visible.forEach((entry) => {
+          const row = el('div', 'ql-reg-item');
+
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.className = 'ql-reg-check';
+          checkbox.checked = entry.selected;
+          checkbox.setAttribute('aria-label', '选择书签 ' + entry.name);
+          checkbox.addEventListener('change', (e) => {
+            entry.selected = e.target.checked;
+            updateSummaryAndSubmit();
+          });
+
+          const fields = el('div', 'ql-reg-fields');
+
+          const nameRow = el('div', 'ql-reg-name-row');
+          const iconPreview = el('span', 'ql-reg-icon-badge');
+          const badge = protocol.getBadgeInfo(entry.name, entry.url);
+          iconPreview.textContent = badge.char;
+          iconPreview.style.background = badge.gradient;
+          iconPreview.style.color = '#fff';
+          iconPreview.style.border = 'none';
+
+          const nameInput = el('input', 'ql-input');
+          nameInput.type = 'text';
+          nameInput.maxLength = 40;
+          nameInput.value = entry.name;
+          nameInput.placeholder = '显示名称';
+          nameInput.addEventListener('input', (e) => {
+            entry.name = e.target.value;
+          });
+          nameRow.appendChild(iconPreview);
+          nameRow.appendChild(nameInput);
+
+          const urlLine = el('div', 'ql-bookmark-url', entry.url);
+          urlLine.title = entry.url;
+
+          const meta = el('div', 'ql-reg-meta');
+          meta.appendChild(el('span', 'ql-reg-scheme', entry.folder));
+          if (entry.exists) {
+            meta.appendChild(el('span', 'ql-tag-muted', '已存在'));
+          }
+
+          fields.appendChild(nameRow);
+          fields.appendChild(urlLine);
+          fields.appendChild(meta);
+
+          row.appendChild(checkbox);
+          row.appendChild(fields);
+          listEl.appendChild(row);
+        });
+
+        updateSummaryAndSubmit();
+      }
+
+      folderSelect.addEventListener('change', (e) => {
+        draft.folderFilter = e.target.value;
+        renderBookmarkRows();
+      });
+
+      searchInput.addEventListener('input', (e) => {
+        draft.search = e.target.value;
+        renderBookmarkRows();
+      });
+
+      toggleAllBtn.addEventListener('click', () => {
+        const visible = getVisibleEntries();
+        if (visible.length === 0) return;
+        const allSelected = visible.every((x) => x.selected);
+        visible.forEach((x) => {
+          x.selected = !allSelected;
+        });
+        renderBookmarkRows();
+      });
+
+      const footer = el('div', 'ql-form-footer');
+      const reloadBtn = el('button', 'ql-btn is-sm', '重新读取');
+      reloadBtn.type = 'button';
+      reloadBtn.addEventListener('click', () => {
+        runSafe(() => loadBookmarkDraft());
+      });
+
+      const rightGroup = el('div', 'ql-form-footer-group');
+      const cancelBtn = el('button', 'ql-btn', '取消');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => {
+        returnToList();
+      });
+
+      submitBtn = el('button', 'ql-btn is-primary', '导入所选');
+      submitBtn.type = 'button';
+      submitBtn.addEventListener('click', () => {
+        const selectedEntries = draft.entries.filter((x) => x.selected);
+        if (selectedEntries.length === 0) {
+          showToast('请至少勾选一个书签');
+          return;
+        }
+        const chosen = [];
+        for (const x of selectedEntries) {
+          const captured = resolveCurrentPageCapture({ title: x.name, url: x.url }, protocol);
+          if (!captured) {
+            showToast(`链接无效（${x.name || x.url}）`);
+            return;
+          }
+          chosen.push({
+            name: captured.name,
+            url: captured.url,
+            iconType: 'auto',
+            iconValue: ''
+          });
+        }
+        runSafe(async () => {
+          const res = await store.addItemsBatch(chosen);
+          state.items = res.items;
+          returnToList({ toast: `已导入 ${res.added.length} 个书签` });
+        });
+      });
+
+      rightGroup.appendChild(cancelBtn);
+      rightGroup.appendChild(submitBtn);
+      footer.appendChild(reloadBtn);
+      footer.appendChild(rightGroup);
+      wrap.appendChild(footer);
+
+      renderBookmarkRows();
+
+      body.appendChild(wrap);
+      mountToast(body);
+      return body;
+    }
+
     function render() {
       itemsHostRef = null;
       layoutBtnRef = null;
@@ -1932,6 +2625,8 @@
         panel.appendChild(renderSettingsView());
       } else if (state.view === 'reg-import') {
         panel.appendChild(renderRegImportView());
+      } else if (state.view === 'bookmark-import') {
+        panel.appendChild(renderBookmarkImportView());
       } else {
         panel.appendChild(renderListView());
       }
@@ -2005,8 +2700,25 @@
             state.settings = await store.saveSettings({ autoFavicon: false });
           }
         }
+        if (hasPageProvider) {
+          await resolveLiveCurrentPage();
+        }
         notifySettings();
-        render();
+        if (state.view === 'bookmark-import') {
+          if (mode === 'dock') {
+            state.view = 'list';
+          } else {
+            const hasBookmarkPerm = await queryBookmarksPermission();
+            if (hasBookmarkPerm) {
+              await loadBookmarkDraft();
+            } else {
+              state.bookmarkDraft = createEmptyBookmarkDraft(true);
+              render();
+            }
+          }
+        } else {
+          render();
+        }
         if (typeof opts.onReady === 'function') {
           opts.onReady();
         }
@@ -2050,6 +2762,17 @@
         refreshListInPlace();
       } else if (state.view === 'settings' && faviconDisplayChanged) {
         render();
+      } else if (
+        state.view === 'bookmark-import' &&
+        itemsChanged &&
+        state.bookmarkDraft &&
+        Array.isArray(state.bookmarkDraft.entries)
+      ) {
+        const existingUrls = new Set(state.items.map((x) => x.url.toLowerCase()));
+        state.bookmarkDraft.entries.forEach((entry) => {
+          entry.exists = existingUrls.has(entry.url.toLowerCase());
+        });
+        render();
       }
     });
 
@@ -2077,6 +2800,9 @@
   global.QLDock.mountPanel = mountPanel;
   global.QLDock.resolveAutoFaviconUrl = resolveAutoFaviconUrl;
   global.QLDock.supportsOptionalFaviconSetting = supportsOptionalFaviconSetting;
+  global.QLDock.supportsBookmarkImport = supportsBookmarkImport;
+  global.QLDock.resolveCurrentPageCapture = resolveCurrentPageCapture;
+  global.QLDock.flattenBookmarkTree = flattenBookmarkTree;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
   global.QLDock.filterAndRankItems = filterAndRankItems;
 
@@ -2085,6 +2811,9 @@
       mountPanel,
       resolveAutoFaviconUrl,
       supportsOptionalFaviconSetting,
+      supportsBookmarkImport,
+      resolveCurrentPageCapture,
+      flattenBookmarkTree,
       scoreShortcutItem,
       filterAndRankItems
     };

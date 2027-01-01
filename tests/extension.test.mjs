@@ -3466,12 +3466,13 @@ test('panel.js：拖拽覆盖层在 mouseleave 与 window dragend 时复位，de
   assert.equal(getWinListenerCount('drop'), 0);
 });
 
-test('Manifest 权限与 web_accessible_resources：Chrome 将 favicon 放入 optional_permissions 并启用 use_dynamic_url，Firefox 保持不变', () => {
+test('Manifest 权限与 web_accessible_resources：Chrome 与 Firefox 保持最小基础权限并将 bookmarks 放入 optional_permissions', () => {
   const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
   const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.firefox.json'), 'utf8'));
 
-  assert.deepEqual(chromeManifest.permissions, ['storage']);
-  assert.deepEqual(chromeManifest.optional_permissions, ['favicon']);
+  assert.deepEqual(chromeManifest.permissions, ['storage', 'activeTab']);
+  assert.equal(chromeManifest.permissions.includes('bookmarks'), false);
+  assert.deepEqual(chromeManifest.optional_permissions, ['favicon', 'bookmarks']);
   assert.ok(Array.isArray(chromeManifest.web_accessible_resources));
   const faviconResource = chromeManifest.web_accessible_resources.find(
     (entry) => Array.isArray(entry.resources) && entry.resources.includes('_favicon/*')
@@ -3480,8 +3481,9 @@ test('Manifest 权限与 web_accessible_resources：Chrome 将 favicon 放入 op
   assert.deepEqual(faviconResource.matches, ['http://*/*', 'https://*/*']);
   assert.equal(faviconResource.use_dynamic_url, true, '必须启用 use_dynamic_url 防止扩展指纹识别');
 
-  assert.deepEqual(firefoxManifest.permissions, ['storage']);
-  assert.equal(firefoxManifest.optional_permissions, undefined);
+  assert.deepEqual(firefoxManifest.permissions, ['storage', 'activeTab']);
+  assert.equal(firefoxManifest.permissions.includes('bookmarks'), false);
+  assert.deepEqual(firefoxManifest.optional_permissions, ['bookmarks']);
   assert.equal(firefoxManifest.web_accessible_resources, undefined);
 });
 
@@ -3883,5 +3885,432 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   tabSettingsApi.destroy();
   popupSettingsApi.destroy();
   dockSettingsApi.destroy();
+  dockApi.destroy();
+});
+
+test('panel.resolveCurrentPageCapture 与 flattenBookmarkTree：严格过滤非网页协议、截断 40 字并保留文件夹路径', () => {
+  const { resolveCurrentPageCapture, flattenBookmarkTree } = require(path.join(ROOT, 'shared/panel.js'));
+
+  const valid = resolveCurrentPageCapture(
+    { title: '  Example Documentation Page  ', url: 'https://docs.example.com/guide?ref=1' },
+    protocol
+  );
+  assert.deepEqual(
+    { ...valid },
+    {
+      name: 'Example Documentation Page',
+      url: 'https://docs.example.com/guide?ref=1',
+      hostname: 'docs.example.com'
+    }
+  );
+
+  // 空标题回退至域名，超长标题截断为 40 字符
+  const fallback = resolveCurrentPageCapture({ title: '   ', url: 'https://sub.example.org/path' }, protocol);
+  assert.equal(fallback.name, 'sub.example.org');
+
+  const longTitle = 'A'.repeat(55);
+  const truncated = resolveCurrentPageCapture({ title: longTitle, url: 'https://example.com/' }, protocol);
+  assert.equal(truncated.name.length, 40);
+  assert.equal(truncated.name, 'A'.repeat(40));
+
+  // 拦截非 http/https 协议
+  for (const badUrl of [
+    'chrome://extensions/',
+    'about:blank',
+    'file:///C:/Users/test.html',
+    'javascript:alert(1)',
+    'vscode://file/test',
+    ''
+  ]) {
+    assert.equal(resolveCurrentPageCapture({ title: 'Bad', url: badUrl }, protocol), null);
+  }
+
+  // 书签树递归遍历：忽略文件夹本身、分隔线及非网页协议
+  const tree = [
+    {
+      id: '0',
+      title: '',
+      children: [
+        {
+          id: '1',
+          title: '书签栏',
+          children: [
+            { id: '10', title: 'GitHub', url: 'https://github.com/' },
+            { id: '11', type: 'separator', title: '' },
+            { id: '12', title: 'Bookmarklet', url: 'javascript:void(0)' },
+            { id: '13', title: 'Chrome Settings', url: 'chrome://settings' },
+            { id: '14', title: 'About', url: 'about:config' },
+            { id: '15', title: 'Local File', url: 'file:///etc/hosts' },
+            { id: '16', title: 'VS Code Protocol', url: 'vscode://open' },
+            {
+              id: '2',
+              title: '工作',
+              children: [
+                { id: '20', title: '', url: 'http://intranet.corp.local/dash' },
+                { id: '21', title: 'B'.repeat(48), url: 'https://work.example.com/long' }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ];
+
+  const parsed = flattenBookmarkTree(tree, protocol);
+  assert.equal(parsed.skippedCount, 5);
+  assert.deepEqual(
+    parsed.entries.map((e) => ({ ...e })),
+    [
+      { name: 'GitHub', url: 'https://github.com/', folder: '书签栏' },
+      { name: 'intranet.corp.local', url: 'http://intranet.corp.local/dash', folder: '书签栏 / 工作' },
+      { name: 'B'.repeat(40), url: 'https://work.example.com/long', folder: '书签栏 / 工作' }
+    ]
+  );
+  assert.deepEqual(
+    parsed.folders.map((f) => ({ ...f })),
+    [
+      { name: '书签栏', count: 1 },
+      { name: '书签栏 / 工作', count: 2 }
+    ]
+  );
+});
+
+test('panel.js 当前页一键保存与填入当前页：支持 SPA 动态变化、重复检测与受限页禁用提示', async () => {
+  const { mockChrome } = createMockChrome();
+  mockChrome.runtime.getManifest = () => ({
+    permissions: ['storage', 'activeTab'],
+    optional_permissions: ['favicon', 'bookmarks']
+  });
+
+  const { doc, win } = createMiniDom();
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  let livePage = { title: 'Home Page', url: 'https://spa.example.com/home' };
+
+  // 1. dock 模式空状态：一键「保存当前页」
+  const dockContainer = doc.createElement('div');
+  const dockApi = ctx.QLDock.mountPanel(dockContainer, {
+    mode: 'dock',
+    currentHostname: 'spa.example.com',
+    getCurrentPage: () => livePage
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const emptySaveBtn = dockContainer
+    .querySelector('.ql-empty-actions')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'capture-current-page');
+  assert.ok(emptySaveBtn, '空状态应渲染「保存当前页」按钮');
+  assert.equal(emptySaveBtn.disabled, false);
+
+  emptySaveBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  let items = await ctx.QLDock.store.loadItems();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].name, 'Home Page');
+  assert.equal(items[0].url, 'https://spa.example.com/home');
+
+  // 2. SPA 路由切换后：进入表单点击「填入当前页」应读取最新标题与 URL
+  livePage = { title: 'Dashboard - Analytics', url: 'https://spa.example.com/dashboard/42' };
+  dockContainer.querySelector('.ql-icon-btn.is-primary').click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const fillBtn = dockContainer
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'fill-current-page');
+  assert.ok(fillBtn, '新增表单应渲染「填入当前页」按钮');
+  fillBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const formInputs = dockContainer.querySelector('.ql-form').querySelectorAll('.ql-input');
+  assert.equal(formInputs[0].value, 'Dashboard - Analytics');
+  assert.equal(formInputs[1].value, 'https://spa.example.com/dashboard/42');
+
+  // 提交保存新 SPA 页面
+  dockContainer.querySelector('.ql-form').dispatchEvent({ type: 'submit' });
+  await new Promise((r) => setTimeout(r, 40));
+  items = await ctx.QLDock.store.loadItems();
+  assert.equal(items.length, 2);
+  assert.equal(items[1].url, 'https://spa.example.com/dashboard/42');
+
+  // 3. 重复 URL 检测：再次填入同一 SPA 页时显示重复警告标签
+  dockContainer.querySelector('.ql-icon-btn.is-primary').click();
+  await new Promise((r) => setTimeout(r, 30));
+  dockContainer
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'fill-current-page')
+    .click();
+  await new Promise((r) => setTimeout(r, 30));
+  const warnBadge = dockContainer.querySelector('.ql-badge-tag.is-warn');
+  assert.ok(warnBadge, '重复链接应显示警告标签');
+  assert.equal(warnBadge.textContent, '已存在相同链接');
+
+  // 4. popup 模式受限页面（chrome://）：捕获按钮禁用且有明确提示
+  const popupContainer = doc.createElement('div');
+  const popupApi = ctx.QLDock.mountPanel(popupContainer, {
+    mode: 'popup',
+    getCurrentPage: async () => ({ title: 'Extensions', url: 'chrome://extensions/' })
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const headerCaptureBtn = popupContainer
+    .querySelector('.ql-header-actions')
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'capture-current-page');
+  assert.ok(headerCaptureBtn);
+  assert.equal(headerCaptureBtn.disabled, true);
+  assert.match(headerCaptureBtn.title, /http\/https/);
+
+  popupApi.destroy();
+  dockApi.destroy();
+});
+
+test('background.js 与 panel.js 书签导入全流程：dock/popup 路由转独立页、按需授权/拒绝、文件夹筛选、搜索、去重与批量同步', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  let bookmarksGranted = false;
+  let requestShouldGrant = false;
+  let requestCalls = 0;
+  let getTreeCalls = 0;
+
+  mockChrome.runtime.getManifest = () => ({
+    permissions: ['storage', 'activeTab'],
+    optional_permissions: ['favicon', 'bookmarks']
+  });
+  mockChrome.permissions = {
+    contains(query, cb) {
+      cb(Boolean(bookmarksGranted && query && Array.isArray(query.permissions) && query.permissions.includes('bookmarks')));
+    },
+    request(query, cb) {
+      requestCalls += 1;
+      if (requestShouldGrant && query && Array.isArray(query.permissions) && query.permissions.includes('bookmarks')) {
+        bookmarksGranted = true;
+        cb(true);
+      } else {
+        cb(false);
+      }
+    }
+  };
+  mockChrome.bookmarks = {
+    getTree(cb) {
+      getTreeCalls += 1;
+      cb([
+        {
+          id: '0',
+          title: '',
+          children: [
+            {
+              id: '1',
+              title: '书签栏',
+              children: [
+                { id: '101', title: 'Existing GitHub', url: 'https://github.com/' },
+                { id: '102', title: 'MDN Web Docs', url: 'https://developer.mozilla.org/' },
+                { id: '103', title: 'Bad JS', url: 'javascript:alert(1)' }
+              ]
+            },
+            {
+              id: '2',
+              title: '阅读列表',
+              children: [
+                { id: '201', title: 'Hacker News', url: 'https://news.ycombinator.com/' }
+              ]
+            }
+          ]
+        }
+      ]);
+    }
+  };
+
+  // 启动 background.js 以处理 QLDOCK_OPEN_TAB_VIEW
+  const bgCtx = {
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Promise,
+    Error,
+    console
+  };
+  bgCtx.globalThis = bgCtx;
+  for (const rel of ['shared/protocol.js', 'shared/store.js', 'background.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), bgCtx, { filename: rel });
+  }
+
+  function createCtx(chromeObj) {
+    const { doc, win } = createMiniDom();
+    const ctx = {
+      chrome: chromeObj,
+      document: doc,
+      window: win,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      Set,
+      Map,
+      Array,
+      Object,
+      Number,
+      Math,
+      Promise,
+      Error,
+      console
+    };
+    ctx.globalThis = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+    for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+    }
+    return { ctx, doc };
+  }
+
+  // Content Script 环境不暴露 permissions / bookmarks / tabs
+  const dockChrome = { runtime: mockChrome.runtime, storage: mockChrome.storage };
+  const { ctx: dockCtx, doc: dockDoc } = createCtx(dockChrome);
+  const { ctx: extCtx, doc: extDoc } = createCtx(mockChrome);
+
+  // 预置一个已存在的 URL 用于验证去重
+  await extCtx.QLDock.store.addItem({ name: 'GitHub', url: 'https://github.com/', iconType: 'auto' });
+
+  // 1. dock 模式在设置页点击「导入书签」：经由 background.js 打开独立标签页，绝不调用 permissions/bookmarks
+  const dockContainer = dockDoc.createElement('div');
+  const dockApi = dockCtx.QLDock.mountPanel(dockContainer, { mode: 'dock', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const dockImportBtn = dockContainer
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'open-bookmark-import');
+  assert.ok(dockImportBtn);
+  dockImportBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(requestCalls, 0);
+  assert.equal(getTreeCalls, 0);
+  assert.equal(createdTabs.length, 1);
+  assert.ok(createdTabs[0].url.endsWith('/popup/popup.html?tab=1&view=bookmark-import'));
+  assert.equal(createdTabs[0].openerTabId, 100);
+
+  // 2. popup 模式在设置页点击「导入书签」：通过 chrome.tabs.create 转入独立标签页
+  const popupContainer = extDoc.createElement('div');
+  const popupApi = extCtx.QLDock.mountPanel(popupContainer, { mode: 'popup', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  popupContainer
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'open-bookmark-import')
+    .click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(createdTabs.length, 2);
+  assert.ok(createdTabs[1].url.endsWith('/popup/popup.html?tab=1&view=bookmark-import'));
+
+  // 3. tab 模式打开 bookmark-import 视图：未授权时显示授权引导，拒绝授权时给出非阻塞 toast
+  const tabContainer = extDoc.createElement('div');
+  const tabApi = extCtx.QLDock.mountPanel(tabContainer, { mode: 'tab', initialView: 'bookmark-import' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  let grantBtn = tabContainer
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'request-bookmarks-permission');
+  assert.ok(grantBtn, '未授权时应显示「授权并读取书签」按钮');
+
+  requestShouldGrant = false;
+  grantBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(requestCalls, 1);
+  assert.equal(getTreeCalls, 0);
+  const denyToast = tabContainer.querySelector('.ql-toast');
+  assert.ok(denyToast && denyToast.textContent.includes('未授予书签权限'));
+
+  // 4. 同意授权后加载书签树：已存在 URL 默认未勾选且标记「已存在」，支持文件夹筛选、搜索、编辑名称并批量导入
+  requestShouldGrant = true;
+  grantBtn = tabContainer
+    .querySelectorAll('button')
+    .find((b) => b.getAttribute('data-action') === 'request-bookmarks-permission');
+  grantBtn.click();
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(requestCalls, 2);
+  assert.equal(getTreeCalls, 1);
+
+  let rows = tabContainer.querySelectorAll('.ql-reg-item');
+  assert.equal(rows.length, 3, '应过滤 javascript: 后渲染 3 条有效网页书签');
+  const checks = rows.map((r) => r.querySelector('.ql-reg-check').checked);
+  assert.deepEqual(checks, [false, true, true], '已存在书签默认不勾选，其余默认勾选');
+  assert.equal(rows[0].querySelector('.ql-tag-muted').textContent, '已存在');
+
+  // 按文件夹筛选为「阅读列表」
+  const folderSelect = tabContainer.querySelector('.ql-select');
+  folderSelect.value = '阅读列表';
+  folderSelect.dispatchEvent({ type: 'change', target: folderSelect });
+  rows = tabContainer.querySelectorAll('.ql-reg-item');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].querySelector('.ql-input').value, 'Hacker News');
+
+  // 编辑名称
+  const hnInput = rows[0].querySelector('.ql-input');
+  hnInput.value = 'HN News';
+  hnInput.dispatchEvent({ type: 'input', target: hnInput });
+
+  // 切回全部文件夹并提交批量导入（MDN + HN News 共 2 项）
+  folderSelect.value = '';
+  folderSelect.dispatchEvent({ type: 'change', target: folderSelect });
+
+  // 打开一个 dock 列表面板以验证 store.onChange 实时同步
+  const liveDockContainer = dockDoc.createElement('div');
+  const liveDockApi = dockCtx.QLDock.mountPanel(liveDockContainer, { mode: 'dock' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(liveDockContainer.querySelectorAll('.ql-card').length, 1);
+
+  const submitBtn = tabContainer
+    .querySelectorAll('.ql-btn.is-primary')
+    .find((b) => b.textContent.includes('导入所选'));
+  assert.ok(submitBtn);
+  assert.equal(submitBtn.textContent, '导入所选 (2)');
+  submitBtn.click();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const savedItems = await extCtx.QLDock.store.loadItems();
+  assert.equal(savedItems.length, 3);
+  assert.deepEqual(
+    savedItems.map((x) => x.name),
+    ['GitHub', 'MDN Web Docs', 'HN News']
+  );
+
+  // 验证 dock 列表已通过 store.onChange 实时更新为 3 张卡片
+  assert.equal(liveDockContainer.querySelectorAll('.ql-card').length, 3);
+
+  liveDockApi.destroy();
+  tabApi.destroy();
+  popupApi.destroy();
   dockApi.destroy();
 });
