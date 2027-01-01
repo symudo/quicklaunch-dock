@@ -15,9 +15,9 @@
 
 ## 权限说明
 
-- **`storage`**（Chrome / Edge / Firefox）：仅用于在浏览器本地保存快捷方式列表与插件设置。
-- **`favicon`**（仅 Chrome / Edge）：用于通过 Chromium MV3 本地缓存接口（`_favicon/`）为 `http` / `https` 网页快捷方式自动展示站点图标，不在 Content Script 中向第三方站点直连请求 `/favicon.ico`；同时在 `web_accessible_resources` 中启用了 `use_dynamic_url: true` 以防止外部网站通过固定扩展 ID 进行指纹探测。Firefox 版本不申请 `favicon` 权限，网页快捷方式默认回退显示首字徽章。
-- **老版本升级影响**：此前版本仅申请了 `storage` 极简权限。Chrome / Edge 老用户升级到新增 `favicon` 权限的版本时，浏览器可能会暂时禁用扩展并提示重新确认权限，在扩展管理页点击确认重新启用即可恢复使用。
+- **`storage`**（默认必选，Chrome / Edge / Firefox）：仅用于在浏览器本地保存快捷方式列表与插件设置。默认安装与升级均仅申请这一项极简权限，不会在老用户升级时触发禁用或重新确认权限警告。
+- **`favicon`**（可选权限，仅 Chrome / Edge）：声明在 `optional_permissions` 中且默认关闭，不会在安装或升级时自动申请。用户可在扩展设置页按需开启「自动显示网页图标」，授权后通过 Chromium MV3 本地缓存接口（`_favicon/`）为 `http` / `https` 网页快捷方式展示站点图标，不在 Content Script 中向第三方站点直连请求 `/favicon.ico`；同时在 `web_accessible_resources` 中启用了 `use_dynamic_url: true` 以防止外部网站通过固定扩展 ID 进行指纹探测。Firefox 版本不申请该权限，也不展示该开关，网页快捷方式默认显示首字徽章。
+- **已知限制**：Chromium `_favicon/` 对从未访问过或没有站点图标的网页会返回 `200` 状态码及默认灰色地球占位图（`naturalWidth > 0`），不会触发 `onerror` 或 `0x0` 回退至彩色首字徽章；如需自定义展示，可在编辑快捷方式时切换为 Emoji 或图片图标。
 
 ## 安装方式
 

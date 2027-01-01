@@ -3466,12 +3466,12 @@ test('panel.js：拖拽覆盖层在 mouseleave 与 window dragend 时复位，de
   assert.equal(getWinListenerCount('drop'), 0);
 });
 
-test('Manifest 权限与 web_accessible_resources：Chrome 启用 favicon 与 use_dynamic_url，Firefox 保持不变', () => {
+test('Manifest 权限与 web_accessible_resources：Chrome 将 favicon 放入 optional_permissions 并启用 use_dynamic_url，Firefox 保持不变', () => {
   const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
   const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.firefox.json'), 'utf8'));
 
-  assert.ok(chromeManifest.permissions.includes('storage'));
-  assert.ok(chromeManifest.permissions.includes('favicon'));
+  assert.deepEqual(chromeManifest.permissions, ['storage']);
+  assert.deepEqual(chromeManifest.optional_permissions, ['favicon']);
   assert.ok(Array.isArray(chromeManifest.web_accessible_resources));
   const faviconResource = chromeManifest.web_accessible_resources.find(
     (entry) => Array.isArray(entry.resources) && entry.resources.includes('_favicon/*')
@@ -3481,22 +3481,22 @@ test('Manifest 权限与 web_accessible_resources：Chrome 启用 favicon 与 us
   assert.equal(faviconResource.use_dynamic_url, true, '必须启用 use_dynamic_url 防止扩展指纹识别');
 
   assert.deepEqual(firefoxManifest.permissions, ['storage']);
-  assert.equal(firefoxManifest.permissions.includes('favicon'), false);
+  assert.equal(firefoxManifest.optional_permissions, undefined);
   assert.equal(firefoxManifest.web_accessible_resources, undefined);
 });
 
-test('panel.resolveAutoFaviconUrl：与 protocol.js 解耦，仅在具备 Chromium favicon 权限时解析本地缓存图标', () => {
+test('panel.resolveAutoFaviconUrl 与 supportsOptionalFaviconSetting：严格校验可选权限与授权/开关状态', () => {
   // protocol.js 保持纯 URL 校验模块，不包含运行时 favicon 解析
   assert.equal(protocol.getAutoFaviconUrl, undefined);
 
-  const { resolveAutoFaviconUrl } = require(path.join(ROOT, 'shared/panel.js'));
+  const { resolveAutoFaviconUrl, supportsOptionalFaviconSetting } = require(path.join(ROOT, 'shared/panel.js'));
 
-  const chromiumRuntime = {
+  const chromiumOptionalRuntime = {
     getURL(rel) {
       return 'chrome-extension://abcdef123456/' + rel.replace(/^\/+/, '');
     },
     getManifest() {
-      return { permissions: ['storage', 'favicon'] };
+      return { permissions: ['storage'], optional_permissions: ['favicon'] };
     }
   };
 
@@ -3524,8 +3524,42 @@ test('panel.resolveAutoFaviconUrl：与 protocol.js 解耦，仅在具备 Chromi
     }
   };
 
-  // Chromium 具备 favicon 权限时返回 _favicon/ 本地缓存地址
-  const chromeFav = resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, chromiumRuntime);
+  const mockPermsApi = {
+    contains(_q, cb) {
+      cb(false);
+    },
+    request(_q, cb) {
+      cb(true);
+    }
+  };
+
+  // supportsOptionalFaviconSetting：仅 Chromium 扩展页（manifest 含 optional_permissions: favicon 且有 chrome.permissions）返回 true
+  assert.equal(supportsOptionalFaviconSetting(chromiumOptionalRuntime, mockPermsApi), true);
+  assert.equal(supportsOptionalFaviconSetting(chromiumOptionalRuntime, null), false); // Content Script 无 chrome.permissions
+  assert.equal(supportsOptionalFaviconSetting(firefoxRuntime, mockPermsApi), false); // Firefox 无 optional_permissions: favicon
+  assert.equal(supportsOptionalFaviconSetting(chromiumNoPermRuntime, mockPermsApi), false);
+
+  // optional_permissions 模式下：必须同时满足 enabled: true 且 granted: true 才返回 _favicon/
+  assert.equal(resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, chromiumOptionalRuntime), null);
+  assert.equal(
+    resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, chromiumOptionalRuntime, {
+      enabled: true,
+      granted: false
+    }),
+    null
+  );
+  assert.equal(
+    resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, chromiumOptionalRuntime, {
+      enabled: false,
+      granted: true
+    }),
+    null
+  );
+
+  const chromeFav = resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, chromiumOptionalRuntime, {
+    enabled: true,
+    granted: true
+  });
   assert.ok(chromeFav);
   const parsedChromeFav = new URL(chromeFav);
   assert.equal(parsedChromeFav.protocol, 'chrome-extension:');
@@ -3534,57 +3568,177 @@ test('panel.resolveAutoFaviconUrl：与 protocol.js 解耦，仅在具备 Chromi
   assert.equal(parsedChromeFav.searchParams.get('pageUrl'), 'https://github.com/symudo/quicklaunch-dock');
   assert.ok(Number(parsedChromeFav.searchParams.get('size')) >= 32);
 
-  // Firefox、无 favicon 权限、缺失 getManifest 或无运行时均返回 null（禁止跨站直连 /favicon.ico）
-  assert.equal(resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, firefoxRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('http://localhost:3000/dashboard', protocol, firefoxRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('https://example.com/page', protocol, chromiumNoPermRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('https://example.com/page', protocol, chromiumNoGetManifestRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('https://example.com/page', protocol, null), null);
+  // Firefox、无 favicon 声明、缺失 getManifest 或无运行时均返回 null（禁止跨站直连 /favicon.ico）
+  assert.equal(
+    resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, firefoxRuntime, {
+      enabled: true,
+      granted: true
+    }),
+    null
+  );
+  assert.equal(
+    resolveAutoFaviconUrl('https://example.com/page', protocol, chromiumNoPermRuntime, {
+      enabled: true,
+      granted: true
+    }),
+    null
+  );
+  assert.equal(
+    resolveAutoFaviconUrl('https://example.com/page', protocol, chromiumNoGetManifestRuntime, {
+      enabled: true,
+      granted: true
+    }),
+    null
+  );
+  assert.equal(resolveAutoFaviconUrl('https://example.com/page', protocol, null, { enabled: true, granted: true }), null);
 
   // 自定义协议与非法/被拦截链接返回 null（不触发图片请求）
-  assert.equal(resolveAutoFaviconUrl('vscode://', protocol, chromiumRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('obsidian://open?vault=Notes', protocol, chromiumRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('mailto:dev@example.com', protocol, chromiumRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('javascript:alert(1)', protocol, chromiumRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('file:///etc/hosts', protocol, chromiumRuntime), null);
-  assert.equal(resolveAutoFaviconUrl('', protocol, chromiumRuntime), null);
+  assert.equal(resolveAutoFaviconUrl('vscode://', protocol, chromiumOptionalRuntime, { enabled: true, granted: true }), null);
+  assert.equal(
+    resolveAutoFaviconUrl('obsidian://open?vault=Notes', protocol, chromiumOptionalRuntime, { enabled: true, granted: true }),
+    null
+  );
+  assert.equal(
+    resolveAutoFaviconUrl('mailto:dev@example.com', protocol, chromiumOptionalRuntime, { enabled: true, granted: true }),
+    null
+  );
+  assert.equal(
+    resolveAutoFaviconUrl('javascript:alert(1)', protocol, chromiumOptionalRuntime, { enabled: true, granted: true }),
+    null
+  );
+  assert.equal(
+    resolveAutoFaviconUrl('file:///etc/hosts', protocol, chromiumOptionalRuntime, { enabled: true, granted: true }),
+    null
+  );
+  assert.equal(resolveAutoFaviconUrl('', protocol, chromiumOptionalRuntime, { enabled: true, granted: true }), null);
 });
 
-test('panel.js 与 styles.js：auto 模式在有权限时渲染 Favicon、无权限/错误/0x0 回退首字徽章并保留表单标签', async () => {
-  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
-  assert.match(PANEL_CSS, /\.ql-avatar\.is-favicon\s+img\s*\{[^}]*object-fit:\s*contain[^}]*padding:/s);
+test('background.js 可选 favicon 权限状态同步：启动检测、onAdded/onRemoved 同步并在撤销权限时自动关闭设置', async () => {
+  const { mockChrome, storageData } = createMockChrome();
+  let hasFaviconPerm = false;
+  const addedListeners = [];
+  const removedListeners = [];
+  mockChrome.runtime.getManifest = () => ({ permissions: ['storage'], optional_permissions: ['favicon'] });
+  mockChrome.permissions = {
+    contains(query, cb) {
+      cb(Boolean(hasFaviconPerm && query && Array.isArray(query.permissions) && query.permissions.includes('favicon')));
+    },
+    onAdded: {
+      addListener(fn) {
+        addedListeners.push(fn);
+      }
+    },
+    onRemoved: {
+      addListener(fn) {
+        removedListeners.push(fn);
+      }
+    }
+  };
 
-  const { mockChrome } = createMockChrome();
-  mockChrome.runtime.getManifest = () => ({ permissions: ['storage', 'favicon'] });
-  const { doc, win } = createMiniDom();
+  // 预置一个旧设置 autoFavicon: true，但实际尚未授予权限
+  storageData[store.STORAGE_KEY_SETTINGS] = { ...store.DEFAULT_SETTINGS, autoFavicon: true };
+  storageData[store.STORAGE_KEY_FAVICON_GRANTED] = true;
 
-  const ctx = {
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
     chrome: mockChrome,
-    document: doc,
-    window: win,
     URL,
     URLSearchParams,
     encodeURIComponent,
-    setTimeout,
-    clearTimeout,
     Set,
-    Array,
-    Object,
-    Number,
-    Math,
     Promise,
     Error,
-    console
-  };
-  ctx.globalThis = ctx;
-  ctx.self = ctx;
-  ctx.top = ctx;
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+  await new Promise((r) => setTimeout(r, 30));
 
-  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
-    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  // 启动检测发现未授权 -> 同步 faviconGranted=false 并关闭 autoFavicon
+  assert.equal(storageData[store.STORAGE_KEY_FAVICON_GRANTED], false);
+  assert.equal(storageData[store.STORAGE_KEY_SETTINGS].autoFavicon, false);
+
+  // 权限被授予 -> onAdded 同步 faviconGranted=true
+  hasFaviconPerm = true;
+  addedListeners.forEach((fn) => fn({ permissions: ['favicon'] }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(storageData[store.STORAGE_KEY_FAVICON_GRANTED], true);
+
+  // 开启设置后，外部撤销权限 -> onRemoved 同步 faviconGranted=false 并关闭 autoFavicon
+  storageData[store.STORAGE_KEY_SETTINGS] = { ...store.DEFAULT_SETTINGS, autoFavicon: true };
+  hasFaviconPerm = false;
+  removedListeners.forEach((fn) => fn({ permissions: ['favicon'] }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(storageData[store.STORAGE_KEY_FAVICON_GRANTED], false);
+  assert.equal(storageData[store.STORAGE_KEY_SETTINGS].autoFavicon, false);
+});
+
+test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页授权、Content Script 联动渲染与回退首字徽章', async () => {
+  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  assert.match(PANEL_CSS, /\.ql-avatar\.is-favicon\s+img\s*\{[^}]*object-fit:\s*contain[^}]*padding:/s);
+
+  const { mockChrome, createdTabs } = createMockChrome();
+  let permGranted = false;
+  let requestResult = false;
+  let requestCalls = 0;
+  mockChrome.runtime.getManifest = () => ({ permissions: ['storage'], optional_permissions: ['favicon'] });
+  mockChrome.permissions = {
+    contains(query, cb) {
+      cb(Boolean(permGranted && query && Array.isArray(query.permissions) && query.permissions.includes('favicon')));
+    },
+    request(query, cb) {
+      requestCalls += 1;
+      if (requestResult && query && Array.isArray(query.permissions) && query.permissions.includes('favicon')) {
+        permGranted = true;
+        cb(true);
+      } else {
+        cb(false);
+      }
+    }
+  };
+
+  function createPanelCtx(chromeObj) {
+    const { doc, win } = createMiniDom();
+    const ctx = {
+      chrome: chromeObj,
+      document: doc,
+      window: win,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      Set,
+      Array,
+      Object,
+      Number,
+      Math,
+      Promise,
+      Error,
+      console
+    };
+    ctx.globalThis = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+    for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+    }
+    return { ctx, doc };
   }
 
-  await ctx.QLDock.store.addItemsBatch([
+  // 模拟 Content Script 环境（共享同一套 storage/runtime，但没有 chrome.permissions）
+  const dockChrome = {
+    runtime: mockChrome.runtime,
+    storage: mockChrome.storage
+  };
+
+  const { ctx: extCtx, doc: extDoc } = createPanelCtx(mockChrome);
+  const { ctx: dockCtx, doc: dockDoc } = createPanelCtx(dockChrome);
+
+  await extCtx.QLDock.store.addItemsBatch([
     { name: 'GitHub', url: 'https://github.com', iconType: 'auto' },
     { name: 'EmptyIcon', url: 'https://empty.example.com', iconType: 'auto' },
     { name: 'BrokenIcon', url: 'https://broken.example.com', iconType: 'auto' },
@@ -3593,15 +3747,61 @@ test('panel.js 与 styles.js：auto 模式在有权限时渲染 Favicon、无权
     { name: 'CustomImg', url: 'https://custom.example.com', iconType: 'image', iconValue: 'https://custom.example.com/logo.png' }
   ]);
 
-  const container = doc.createElement('div');
-  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  // 1. 默认未授权且关闭：Content Script 渲染首字徽章，绝不请求 _favicon/
+  const dockContainer = dockDoc.createElement('div');
+  const dockApi = dockCtx.QLDock.mountPanel(dockContainer, { mode: 'dock' });
   await new Promise((r) => setTimeout(r, 40));
 
-  const cards = container.querySelectorAll('.ql-card');
-  assert.equal(cards.length, 6);
+  let dockCards = dockContainer.querySelectorAll('.ql-card');
+  assert.equal(dockCards.length, 6);
+  assert.equal(dockCards[0].querySelector('.ql-avatar').classList.contains('is-favicon'), false);
+  assert.equal(dockCards[0].querySelector('.ql-avatar').children.length, 0);
+  assert.equal(dockCards[0].querySelector('.ql-avatar').textContent, 'G');
 
-  // 1. 网页 auto 项：渲染带 is-favicon 的 <img>，包含隐私与懒加载属性
-  const ghAvatar = cards[0].querySelector('.ql-avatar');
+  // Content Script 设置页不展示「自动显示网页图标」开关（因无 chrome.permissions）
+  const dockSettingsContainer = dockDoc.createElement('div');
+  const dockSettingsApi = dockCtx.QLDock.mountPanel(dockSettingsContainer, { mode: 'dock', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(
+    dockSettingsContainer.querySelectorAll('.ql-label').some((n) => n.textContent.includes('自动显示网页图标')),
+    false
+  );
+
+  // 2. Popup 设置页：未授权时点击「开启（自动图标）」转入独立标签页 ?tab=1&view=settings，避免浮窗失焦关闭
+  const popupSettingsContainer = extDoc.createElement('div');
+  const popupSettingsApi = extCtx.QLDock.mountPanel(popupSettingsContainer, { mode: 'popup', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(
+    popupSettingsContainer.querySelectorAll('.ql-label').some((n) => n.textContent.includes('自动显示网页图标')),
+    true
+  );
+  const popupEnableBtn = popupSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '开启（自动图标）');
+  assert.ok(popupEnableBtn, 'Popup 设置页应存在「开启（自动图标）」按钮');
+  popupEnableBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(requestCalls, 0, 'Popup 未授权时不应直接触发权限弹窗，应先打开独立标签页');
+  assert.equal(createdTabs.length, 1);
+  assert.ok(createdTabs[0].url.endsWith('/popup/popup.html?tab=1&view=settings'));
+
+  // 3. 独立标签页设置页：点击开启 -> 拒绝授权时保持关闭；同意授权后写入状态并实时同步到 Content Script
+  const tabSettingsContainer = extDoc.createElement('div');
+  const tabSettingsApi = extCtx.QLDock.mountPanel(tabSettingsContainer, { mode: 'tab', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  requestResult = false;
+  tabSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '开启（自动图标）').click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(requestCalls, 1);
+  assert.equal(dockContainer.querySelectorAll('.ql-card')[0].querySelector('.ql-avatar').classList.contains('is-favicon'), false);
+
+  requestResult = true;
+  tabSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '开启（自动图标）').click();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(requestCalls, 2);
+
+  // Content Script 已通过 storage.onChanged 实时切换为 Favicon 渲染
+  dockCards = dockContainer.querySelectorAll('.ql-card');
+  const ghAvatar = dockCards[0].querySelector('.ql-avatar');
   assert.equal(ghAvatar.classList.contains('is-favicon'), true);
   assert.equal(ghAvatar.classList.contains('is-image'), true);
   const ghImg = ghAvatar.children[0];
@@ -3610,14 +3810,13 @@ test('panel.js 与 styles.js：auto 模式在有权限时渲染 Favicon、无权
   assert.equal(ghImg.loading, 'lazy');
   assert.equal(ghImg.decoding, 'async');
   assert.ok(ghImg.src.startsWith('chrome-extension://mock-ext-id/_favicon/?'));
-  // 正常加载（naturalWidth > 0）保持图片不变
   ghImg.naturalWidth = 32;
   ghImg.onload();
   assert.equal(ghAvatar.classList.contains('is-favicon'), true);
   assert.equal(ghAvatar.children.length, 1);
 
-  // 2. 0x0 响应：onload 时 naturalWidth === 0 自动回退首字徽章
-  const emptyAvatar = cards[1].querySelector('.ql-avatar');
+  // 4. 0x0 响应：onload 时 naturalWidth === 0 自动回退首字徽章
+  const emptyAvatar = dockCards[1].querySelector('.ql-avatar');
   const emptyImg = emptyAvatar.children[0];
   assert.equal(emptyImg.tagName, 'IMG');
   emptyImg.naturalWidth = 0;
@@ -3628,8 +3827,8 @@ test('panel.js 与 styles.js：auto 模式在有权限时渲染 Favicon、无权
   assert.equal(emptyAvatar.textContent, 'E');
   assert.ok(emptyAvatar.style.background.startsWith('linear-gradient('));
 
-  // 3. 加载失败：onerror 自动回退首字徽章
-  const brokenAvatar = cards[2].querySelector('.ql-avatar');
+  // 5. 加载失败：onerror 自动回退首字徽章
+  const brokenAvatar = dockCards[2].querySelector('.ql-avatar');
   const brokenImg = brokenAvatar.children[0];
   assert.equal(brokenImg.tagName, 'IMG');
   brokenImg.onerror();
@@ -3639,41 +3838,50 @@ test('panel.js 与 styles.js：auto 模式在有权限时渲染 Favicon、无权
   assert.equal(brokenAvatar.textContent, 'B');
   assert.ok(brokenAvatar.style.background.startsWith('linear-gradient('));
 
-  // 4. 自定义协议 auto 项：直接渲染首字徽章，不创建 <img>
-  const vscodeAvatar = cards[3].querySelector('.ql-avatar');
+  // 6. 自定义协议 auto 项与手动 emoji/image 项保持原有行为
+  const vscodeAvatar = dockCards[3].querySelector('.ql-avatar');
   assert.equal(vscodeAvatar.classList.contains('is-favicon'), false);
   assert.equal(vscodeAvatar.children.length, 0);
   assert.equal(vscodeAvatar.textContent, 'V');
 
-  // 5. 手动 emoji 与 image 项保持原有行为
-  const emojiAvatar = cards[4].querySelector('.ql-avatar');
+  const emojiAvatar = dockCards[4].querySelector('.ql-avatar');
   assert.equal(emojiAvatar.classList.contains('is-emoji'), true);
   assert.equal(emojiAvatar.textContent, '📝');
 
-  const customImgAvatar = cards[5].querySelector('.ql-avatar');
+  const customImgAvatar = dockCards[5].querySelector('.ql-avatar');
   assert.equal(customImgAvatar.classList.contains('is-image'), true);
   assert.equal(customImgAvatar.classList.contains('is-favicon'), false);
   assert.equal(customImgAvatar.children[0].src, 'https://custom.example.com/logo.png');
 
-  // 6. 表单视图保留原有「首字徽章」选项文案
-  const formContainer = doc.createElement('div');
-  const formApi = ctx.QLDock.mountPanel(formContainer, { mode: 'popup', initialView: 'form' });
+  // 7. 关闭开关后 Content Script 实时回退首字徽章
+  tabSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '关闭（首字徽章）').click();
+  await new Promise((r) => setTimeout(r, 40));
+  const ghAvatarAfterOff = dockContainer.querySelectorAll('.ql-card')[0].querySelector('.ql-avatar');
+  assert.equal(ghAvatarAfterOff.classList.contains('is-favicon'), false);
+  assert.equal(ghAvatarAfterOff.children.length, 0);
+  assert.equal(ghAvatarAfterOff.textContent, 'G');
+
+  // 8. 表单视图保留原有「首字徽章」选项文案
+  const formContainer = extDoc.createElement('div');
+  const formApi = extCtx.QLDock.mountPanel(formContainer, { mode: 'popup', initialView: 'form' });
   await new Promise((r) => setTimeout(r, 40));
   const segLabels = formContainer.querySelectorAll('.ql-seg-btn').map((b) => b.textContent);
   assert.deepEqual(segLabels, ['首字徽章', 'Emoji', '图片图标']);
 
-  // 7. 无 favicon 权限环境（如 Firefox）：网页 auto 项直接渲染首字徽章，不创建 <img>
+  // 9. Firefox 环境（无 optional_permissions: favicon）：设置页不展示开关，列表不创建 <img>
   mockChrome.runtime.getManifest = () => ({ permissions: ['storage'] });
-  const ffContainer = doc.createElement('div');
-  const ffApi = ctx.QLDock.mountPanel(ffContainer, { mode: 'popup' });
+  const ffSettingsContainer = extDoc.createElement('div');
+  const ffSettingsApi = extCtx.QLDock.mountPanel(ffSettingsContainer, { mode: 'tab', initialView: 'settings' });
   await new Promise((r) => setTimeout(r, 40));
-  const ffCards = ffContainer.querySelectorAll('.ql-card');
-  const ffGhAvatar = ffCards[0].querySelector('.ql-avatar');
-  assert.equal(ffGhAvatar.classList.contains('is-favicon'), false);
-  assert.equal(ffGhAvatar.children.length, 0);
-  assert.equal(ffGhAvatar.textContent, 'G');
+  assert.equal(
+    ffSettingsContainer.querySelectorAll('.ql-label').some((n) => n.textContent.includes('自动显示网页图标')),
+    false
+  );
 
-  ffApi.destroy();
+  ffSettingsApi.destroy();
   formApi.destroy();
-  api.destroy();
+  tabSettingsApi.destroy();
+  popupSettingsApi.destroy();
+  dockSettingsApi.destroy();
+  dockApi.destroy();
 });

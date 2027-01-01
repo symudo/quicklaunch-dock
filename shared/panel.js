@@ -39,23 +39,46 @@
     });
   }
 
-  function hasChromiumFaviconPermission(rt) {
+  function getFaviconManifestCapability(rt) {
     if (!rt || typeof rt.getURL !== 'function' || typeof rt.getManifest !== 'function') {
-      return false;
+      return { required: false, optional: false };
     }
     try {
       const manifest = rt.getManifest();
-      return Boolean(
-        manifest &&
-          Array.isArray(manifest.permissions) &&
-          manifest.permissions.includes('favicon')
-      );
+      if (!manifest) {
+        return { required: false, optional: false };
+      }
+      const perms = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+      const optPerms = Array.isArray(manifest.optional_permissions) ? manifest.optional_permissions : [];
+      return {
+        required: perms.includes('favicon'),
+        optional: optPerms.includes('favicon')
+      };
     } catch (_) {
-      return false;
+      return { required: false, optional: false };
     }
   }
 
-  function resolveAutoFaviconUrl(rawUrl, protocol, runtime) {
+  function supportsOptionalFaviconSetting(runtime, permissionsApi) {
+    const rt =
+      runtime !== undefined
+        ? runtime
+        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+    const perms =
+      permissionsApi !== undefined
+        ? permissionsApi
+        : (global.chrome && global.chrome.permissions) || null;
+    if (!getFaviconManifestCapability(rt).optional) {
+      return false;
+    }
+    return Boolean(
+      perms &&
+        typeof perms.contains === 'function' &&
+        typeof perms.request === 'function'
+    );
+  }
+
+  function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
     if (!protocol || typeof protocol.validateUrl !== 'function') {
       return null;
     }
@@ -67,7 +90,15 @@
       runtime !== undefined
         ? runtime
         : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
-    if (!hasChromiumFaviconPermission(rt)) {
+    const cap = getFaviconManifestCapability(rt);
+    if (!cap.required && !cap.optional) {
+      return null;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    if (opts.enabled === false) {
+      return null;
+    }
+    if (!cap.required && !(opts.enabled === true && opts.granted === true)) {
       return null;
     }
     try {
@@ -88,7 +119,7 @@
     avatar.textContent = badge.char;
   }
 
-  function createAvatarNode(item, protocol) {
+  function createAvatarNode(item, protocol, faviconOpts) {
     const avatar = el('span', 'ql-avatar');
     avatar.setAttribute('aria-hidden', 'true');
     if (item.iconType === 'emoji' && item.iconValue) {
@@ -108,7 +139,7 @@
       return avatar;
     }
     if (item.iconType === 'auto') {
-      const faviconUrl = resolveAutoFaviconUrl(item.url, protocol);
+      const faviconUrl = resolveAutoFaviconUrl(item.url, protocol, undefined, faviconOpts);
       if (faviconUrl) {
         avatar.classList.add('is-image', 'is-favicon');
         const img = document.createElement('img');
@@ -359,6 +390,7 @@
     let state = {
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
+      faviconGranted: false,
       view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
       editingId: null,
       confirmDelete: false,
@@ -516,6 +548,53 @@
       } catch (err) {
         showToast((err && err.message) || '操作失败，请重试');
       }
+    }
+
+    function getFaviconOptions() {
+      return {
+        enabled: Boolean(state.settings && state.settings.autoFavicon),
+        granted: Boolean(state.faviconGranted)
+      };
+    }
+
+    function queryFaviconPermission() {
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.permissions || typeof global.chrome.permissions.contains !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.permissions.contains({ permissions: ['favicon'] }, (granted) => {
+            if (global.chrome.runtime && global.chrome.runtime.lastError) {
+              resolve(false);
+              return;
+            }
+            resolve(Boolean(granted));
+          });
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    function requestFaviconPermission() {
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.permissions || typeof global.chrome.permissions.request !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.permissions.request({ permissions: ['favicon'] }, (granted) => {
+            if (global.chrome.runtime && global.chrome.runtime.lastError) {
+              resolve(false);
+              return;
+            }
+            resolve(Boolean(granted));
+          });
+        } catch (_) {
+          resolve(false);
+        }
+      });
     }
 
     function openInTabForFileAction(targetView) {
@@ -964,7 +1043,7 @@
         if (isActive) launchBtn.setAttribute('aria-current', 'true');
         launchBtn.addEventListener('click', () => handleLaunch(item));
 
-        launchBtn.appendChild(createAvatarNode(item, protocol));
+        launchBtn.appendChild(createAvatarNode(item, protocol, getFaviconOptions()));
         launchBtn.appendChild(buildLabelNode(item));
         itemEl.appendChild(launchBtn);
 
@@ -1394,6 +1473,7 @@
           const isSelected = currentValue === opt.value;
           const btn = el('button', 'ql-seg-btn' + (isSelected ? ' is-active' : ''), opt.label);
           btn.type = 'button';
+          if (opt.title) btn.title = opt.title;
           btn.setAttribute('aria-pressed', String(isSelected));
           btn.addEventListener('click', () => {
             runSafe(() => onSelect(opt.value));
@@ -1445,6 +1525,68 @@
         createSettingSaver('theme'),
         false
       );
+
+      if (supportsOptionalFaviconSetting()) {
+        const autoFaviconActive = Boolean(state.settings.autoFavicon && state.faviconGranted);
+        addSegField(
+          '自动显示网页图标',
+          [
+            { value: false, label: '关闭（首字徽章）' },
+            {
+              value: true,
+              label: '开启（自动图标）',
+              title:
+                mode === 'popup' && !state.faviconGranted
+                  ? '将在新标签页打开以便授权网页图标权限'
+                  : '使用浏览器本地缓存的网站图标（按需申请 favicon 权限）'
+            }
+          ],
+          autoFaviconActive,
+          async (enable) => {
+            if (!enable) {
+              if (state.settings.autoFavicon) {
+                state.settings = await store.saveSettings({ autoFavicon: false });
+                notifySettings();
+                showToast('已关闭自动显示网页图标');
+                render();
+              }
+              return;
+            }
+            if (state.faviconGranted) {
+              if (!state.settings.autoFavicon) {
+                state.settings = await store.saveSettings({ autoFavicon: true });
+                notifySettings();
+                showToast('已开启自动显示网页图标');
+                render();
+              }
+              return;
+            }
+            if (mode === 'popup') {
+              if (openInTabForFileAction('settings')) {
+                return;
+              }
+            }
+            const granted = await requestFaviconPermission();
+            if (granted) {
+              state.faviconGranted = true;
+              await store.setFaviconPermissionGranted(true);
+              state.settings = await store.saveSettings({ autoFavicon: true });
+              notifySettings();
+              showToast('已授权并开启自动显示网页图标');
+            } else {
+              state.faviconGranted = false;
+              await store.setFaviconPermissionGranted(false);
+              if (state.settings.autoFavicon) {
+                state.settings = await store.saveSettings({ autoFavicon: false });
+                notifySettings();
+              }
+              showToast('未授予网页图标权限，已保持关闭');
+            }
+            render();
+          },
+          true
+        );
+      }
 
       addSegField(
         '自定义协议打开方式',
@@ -1852,6 +1994,17 @@
         const data = await store.loadAll();
         state.items = data.items;
         state.settings = data.settings;
+        state.faviconGranted = Boolean(data.faviconGranted);
+        if (supportsOptionalFaviconSetting()) {
+          const liveGranted = await queryFaviconPermission();
+          state.faviconGranted = liveGranted;
+          if (liveGranted !== Boolean(data.faviconGranted)) {
+            await store.setFaviconPermissionGranted(liveGranted);
+          }
+          if (!liveGranted && state.settings.autoFavicon) {
+            state.settings = await store.saveSettings({ autoFavicon: false });
+          }
+        }
         notifySettings();
         render();
         if (typeof opts.onReady === 'function') {
@@ -1874,7 +2027,10 @@
       if (!data || typeof data !== 'object') return;
       const itemsChanged = Object.prototype.hasOwnProperty.call(data, 'items');
       const settingsChanged = Object.prototype.hasOwnProperty.call(data, 'settings');
+      const faviconGrantedChanged = Object.prototype.hasOwnProperty.call(data, 'faviconGranted');
       const prevLayout = state.settings && state.settings.layout;
+      const prevAutoFavicon = Boolean(state.settings && state.settings.autoFavicon);
+      const prevFaviconGranted = Boolean(state.faviconGranted);
 
       if (itemsChanged) {
         state.items = data.items;
@@ -1883,9 +2039,17 @@
         state.settings = data.settings;
         notifySettings();
       }
+      if (faviconGrantedChanged) {
+        state.faviconGranted = Boolean(data.faviconGranted);
+      }
       const layoutChanged = settingsChanged && state.settings.layout !== prevLayout;
-      if (state.view === 'list' && (itemsChanged || layoutChanged)) {
+      const faviconDisplayChanged =
+        (settingsChanged && Boolean(state.settings.autoFavicon) !== prevAutoFavicon) ||
+        (faviconGrantedChanged && Boolean(state.faviconGranted) !== prevFaviconGranted);
+      if (state.view === 'list' && (itemsChanged || layoutChanged || faviconDisplayChanged)) {
         refreshListInPlace();
+      } else if (state.view === 'settings' && faviconDisplayChanged) {
+        render();
       }
     });
 
@@ -1912,10 +2076,17 @@
   global.QLDock = global.QLDock || {};
   global.QLDock.mountPanel = mountPanel;
   global.QLDock.resolveAutoFaviconUrl = resolveAutoFaviconUrl;
+  global.QLDock.supportsOptionalFaviconSetting = supportsOptionalFaviconSetting;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
   global.QLDock.filterAndRankItems = filterAndRankItems;
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { mountPanel, resolveAutoFaviconUrl, scoreShortcutItem, filterAndRankItems };
+    module.exports = {
+      mountPanel,
+      resolveAutoFaviconUrl,
+      supportsOptionalFaviconSetting,
+      scoreShortcutItem,
+      filterAndRankItems
+    };
   }
 })(globalThis);

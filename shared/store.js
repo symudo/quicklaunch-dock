@@ -4,6 +4,7 @@
   const STORAGE_KEY_ITEMS = 'qldock_items_v1';
   const STORAGE_KEY_SETTINGS = 'qldock_settings_v1';
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
+  const STORAGE_KEY_FAVICON_GRANTED = 'qldock_favicon_granted_v1';
 
   const DEFAULT_SETTINGS = {
     side: 'right',        // 'right' | 'left'
@@ -12,6 +13,7 @@
     layout: 'grid',       // 'grid' | 'list'
     theme: 'auto',        // 'auto' | 'light' | 'dark'
     launchMode: 'direct', // 'direct': 原页静默直连（不开新页）; 'relay': 同源中转（自动返回原页）
+    autoFavicon: false,   // true: 自动显示网页图标（需已授予 Chromium 可选 favicon 权限）
     hiddenHosts: []       // 在指定域名隐藏网页边缘拉手
   };
 
@@ -112,6 +114,7 @@
       layout: src.layout === 'list' ? 'list' : 'grid',
       theme: src.theme === 'light' || src.theme === 'dark' ? src.theme : 'auto',
       launchMode: src.launchMode === 'relay' ? 'relay' : 'direct',
+      autoFavicon: typeof src.autoFavicon === 'boolean' ? src.autoFavicon : DEFAULT_SETTINGS.autoFavicon,
       hiddenHosts
     };
   }
@@ -191,10 +194,24 @@
   }
 
   async function loadAll() {
-    const data = await storageGet([STORAGE_KEY_ITEMS, STORAGE_KEY_SETTINGS]);
+    const data = await storageGet([STORAGE_KEY_ITEMS, STORAGE_KEY_SETTINGS, STORAGE_KEY_FAVICON_GRANTED]);
     const items = normalizeItemsList(data[STORAGE_KEY_ITEMS]);
     const settings = normalizeSettings(data[STORAGE_KEY_SETTINGS]);
-    return { items, settings };
+    const faviconGranted = Boolean(data[STORAGE_KEY_FAVICON_GRANTED]);
+    return { items, settings, faviconGranted };
+  }
+
+  async function getFaviconPermissionGranted() {
+    const data = await storageGet([STORAGE_KEY_FAVICON_GRANTED]);
+    return Boolean(data[STORAGE_KEY_FAVICON_GRANTED]);
+  }
+
+  function setFaviconPermissionGranted(granted) {
+    return enqueueWrite(async () => {
+      const next = Boolean(granted);
+      await storageSet({ [STORAGE_KEY_FAVICON_GRANTED]: next });
+      return next;
+    });
   }
 
   let writeQueue = Promise.resolve();
@@ -422,13 +439,19 @@
       if (areaName !== 'local' || !changes) return;
       const hasItems = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_ITEMS);
       const hasSettings = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS);
-      if (!hasItems && !hasSettings) return;
+      const hasFaviconGranted = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_FAVICON_GRANTED);
+      if (!hasItems && !hasSettings && !hasFaviconGranted) return;
       const delta = {};
       if (hasItems) {
         delta.items = normalizeItemsList(changes[STORAGE_KEY_ITEMS] && changes[STORAGE_KEY_ITEMS].newValue);
       }
       if (hasSettings) {
         delta.settings = normalizeSettings(changes[STORAGE_KEY_SETTINGS] && changes[STORAGE_KEY_SETTINGS].newValue);
+      }
+      if (hasFaviconGranted) {
+        delta.faviconGranted = Boolean(
+          changes[STORAGE_KEY_FAVICON_GRANTED] && changes[STORAGE_KEY_FAVICON_GRANTED].newValue
+        );
       }
       try {
         const result = callback(delta);
@@ -503,6 +526,7 @@
     STORAGE_KEY_ITEMS,
     STORAGE_KEY_SETTINGS,
     STORAGE_KEY_KNOWN_SCHEMES,
+    STORAGE_KEY_FAVICON_GRANTED,
     DEFAULT_SETTINGS,
     SAMPLE_ITEMS,
     normalizeItem,
@@ -511,6 +535,8 @@
     loadItems,
     loadSettings,
     loadAll,
+    getFaviconPermissionGranted,
+    setFaviconPermissionGranted,
     saveSettings,
     toggleHiddenHost,
     getKnownSchemes,
