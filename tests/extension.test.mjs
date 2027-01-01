@@ -545,6 +545,7 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
     retryBtn: makeElement(''),
     markKnownBtn: makeElement('none'),
     pauseBtn: makeElement('none'),
+    revokeKnownBtn: makeElement('none'),
     closeBtn: makeElement('')
   };
 
@@ -2535,4 +2536,144 @@ test('content/dock.js 拖拽期间全屏或 hiddenHosts 隐藏时立即中止拖
   assert.equal(harness.handleHit.style.top, '42%');
   assert.equal(settingsWriteCount, 0);
   assert.equal(harness.storageData.qldock_settings_v1.topPercent, 42);
+});
+
+test('store.removeKnownScheme：仅移除单个规范化协议键，保留其余已授权协议并与 background.js 联动', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+  globalThis.chrome = mockChrome;
+
+  await store.markSchemeKnown('Obsidian');
+  await store.markSchemeKnown('vscode');
+  assert.deepEqual(await store.getKnownSchemes(), { obsidian: true, vscode: true });
+
+  // 忽略空值与不存在的协议，不影响已保存记录
+  assert.deepEqual(await store.removeKnownScheme(''), { obsidian: true, vscode: true });
+  assert.deepEqual(await store.removeKnownScheme('steam'), { obsidian: true, vscode: true });
+
+  // 规范化后仅移除 obsidian，保留 vscode
+  const afterRemove = await store.removeKnownScheme('  OBSIDIAN  ');
+  assert.deepEqual(afterRemove, { vscode: true });
+  assert.deepEqual(await store.getKnownSchemes(), { vscode: true });
+
+  // 重新启动被撤销协议时不带 known=1，未撤销协议仍带 known=1
+  await store.openLink({ name: 'Obsidian', url: 'obsidian://open?vault=Work' });
+  await store.openLink({ name: 'VS Code', url: 'vscode://' });
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[0].url.includes('known=1'), false);
+  assert.equal(createdTabs[1].url.includes('known=1'), true);
+
+  // 重新标记后再次带上 known=1
+  await store.markSchemeKnown('obsidian');
+  await store.openLink({ name: 'Obsidian', url: 'obsidian://open?vault=Work' });
+  assert.equal(createdTabs[2].url.includes('known=1'), true);
+});
+
+test('launcher/launch.js 暂停后撤销单协议授权并可立即重新确认', async () => {
+  const env = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('obsidian://open?vault=Work') + '&name=Obsidian&openerTabId=100&known=1',
+    knownSchemes: { obsidian: true, vscode: true }
+  });
+
+  // 初始 known=1 状态：仅显示暂停按钮
+  assert.equal(env.elements.pauseBtn.style.display, '');
+  assert.equal(env.elements.revokeKnownBtn.style.display, 'none');
+  assert.equal(env.elements.markKnownBtn.style.display, 'none');
+
+  // 点击暂停关闭 -> 停止 950ms 定时器，隐藏 pauseBtn，显示 revokeKnownBtn
+  await env.elements.pauseBtn.trigger('click');
+  assert.equal(env.elements.pauseBtn.style.display, 'none');
+  assert.equal(env.elements.revokeKnownBtn.style.display, '');
+  assert.equal(env.elements.markKnownBtn.style.display, 'none');
+  await env.advanceTime(1500);
+  assert.equal(env.sentMessages.length, 0);
+
+  // 点击撤销授权 -> 仅删除 obsidian，保留 vscode，切换为首次授权引导并显示 markKnownBtn
+  await env.elements.revokeKnownBtn.trigger('click');
+  assert.deepEqual(env.storageData.qldock_known_schemes_v1, { vscode: true });
+  assert.equal(env.elements.revokeKnownBtn.style.display, 'none');
+  assert.equal(env.elements.markKnownBtn.style.display, '');
+  assert.equal(env.elements.markKnownBtn.disabled, false);
+  assert.ok(env.elements.status.textContent.includes('始终允许'));
+  assert.ok(env.elements.status.textContent.includes('已勾选，以后自动关'));
+
+  // 在当前页立即重新确认授权 -> 恢复 obsidian=true 并关闭中转页
+  await env.elements.markKnownBtn.trigger('click');
+  assert.deepEqual(env.storageData.qldock_known_schemes_v1, { vscode: true, obsidian: true });
+  assert.deepEqual(env.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+});
+
+test('panel.js 设置页：默认 direct 模式下所有视图均显示重置中转页授权按钮并更新提示文案', async () => {
+  for (const panelMode of ['dock', 'popup', 'tab']) {
+    const { mockChrome, storageData } = createMockChrome();
+    const { doc, win } = createMiniDom();
+
+    const ctx = {
+      chrome: mockChrome,
+      document: doc,
+      window: win,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      Set,
+      Array,
+      Object,
+      Number,
+      Math,
+      Promise,
+      Error,
+      console
+    };
+    ctx.globalThis = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+
+    for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+    }
+
+    await ctx.QLDock.store.markSchemeKnown('obsidian');
+    await ctx.QLDock.store.markSchemeKnown('vscode');
+    assert.deepEqual(storageData.qldock_known_schemes_v1, { obsidian: true, vscode: true });
+
+    const container = doc.createElement('div');
+    const api = ctx.QLDock.mountPanel(container, { mode: panelMode, initialView: 'settings' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 默认 launchMode 为 direct，但重置中转页授权按钮依然渲染
+    const buttons = container.querySelectorAll('button');
+    const resetBtn = buttons.find((b) => b.textContent === '重置中转页授权记录');
+    assert.ok(resetBtn, `${panelMode} 视图在默认 direct 模式下应显示重置中转页授权记录按钮`);
+
+    // 提示框说明工具栏弹窗与独立标签页仍使用同源中转页
+    const tipBox = container.querySelector('.ql-tip-box');
+    assert.ok(tipBox, `${panelMode} 视图应渲染提示框`);
+    assert.ok(tipBox.textContent.includes('工具栏弹窗'), `${panelMode} 提示框应提及工具栏弹窗`);
+    assert.ok(tipBox.textContent.includes('独立标签页'), `${panelMode} 提示框应提及独立标签页`);
+    assert.ok(tipBox.textContent.includes('同源中转页'), `${panelMode} 提示框应提及同源中转页`);
+
+    // 点击重置按钮清空 qldock_known_schemes_v1
+    resetBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(storageData.qldock_known_schemes_v1, {});
+
+    api.destroy();
+  }
 });

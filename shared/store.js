@@ -332,6 +332,19 @@
     });
   }
 
+  function removeKnownScheme(scheme) {
+    return enqueueWrite(async () => {
+      const key = typeof scheme === 'string' ? scheme.trim().toLowerCase() : '';
+      const map = await getKnownSchemes();
+      if (!key || !Object.prototype.hasOwnProperty.call(map, key)) {
+        return map;
+      }
+      delete map[key];
+      await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: map });
+      return map;
+    });
+  }
+
   function clearKnownSchemes() {
     return enqueueWrite(async () => {
       await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: {} });
@@ -502,6 +515,7 @@
     toggleHiddenHost,
     getKnownSchemes,
     markSchemeKnown,
+    removeKnownScheme,
     clearKnownSchemes,
     addItem,
     addItemsBatch,
