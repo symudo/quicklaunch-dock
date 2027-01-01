@@ -197,27 +197,12 @@
     return { items, settings };
   }
 
-  async function loadSettings() {
-    const data = await storageGet([STORAGE_KEY_SETTINGS]);
-    return normalizeSettings(data[STORAGE_KEY_SETTINGS]);
-  }
-
   let writeQueue = Promise.resolve();
 
   function enqueueWrite(task) {
     const run = writeQueue.then(task, task);
     writeQueue = run.catch(() => {});
     return run;
-  }
-
-  async function writeItemsUnlocked(items) {
-    const clean = normalizeItemsList(items);
-    await storageSet({ [STORAGE_KEY_ITEMS]: clean });
-    return clean;
-  }
-
-  function saveItems(items) {
-    return enqueueWrite(() => writeItemsUnlocked(items));
   }
 
   function saveSettings(partial) {
@@ -342,6 +327,19 @@
       if (!key) return {};
       const map = await getKnownSchemes();
       map[key] = true;
+      await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: map });
+      return map;
+    });
+  }
+
+  function removeKnownScheme(scheme) {
+    return enqueueWrite(async () => {
+      const key = typeof scheme === 'string' ? scheme.trim().toLowerCase() : '';
+      const map = await getKnownSchemes();
+      if (!key || !Object.prototype.hasOwnProperty.call(map, key)) {
+        return map;
+      }
+      delete map[key];
       await storageSet({ [STORAGE_KEY_KNOWN_SCHEMES]: map });
       return map;
     });
@@ -513,12 +511,11 @@
     loadItems,
     loadSettings,
     loadAll,
-    loadSettings,
-    saveItems,
     saveSettings,
     toggleHiddenHost,
     getKnownSchemes,
     markSchemeKnown,
+    removeKnownScheme,
     clearKnownSchemes,
     addItem,
     addItemsBatch,

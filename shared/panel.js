@@ -134,6 +134,219 @@
     return avatar;
   }
 
+  const SEARCH_TIER_EXACT = 5000;
+  const SEARCH_TIER_PREFIX = 4000;
+  const SEARCH_TIER_BOUNDARY = 3000;
+  const SEARCH_TIER_SUBSTRING = 2000;
+  const SEARCH_TIER_SUBSEQUENCE = 1000;
+  const SEARCH_URL_PENALTY = 500;
+  const SEARCH_SEPARATOR_RE = /[\s\-_./\\:;,()[\]{}+&@#?=|~"'`!<>^*%$\u3000\u00b7\u2014\uff1a\uff08\uff09\u3010\u3011\u3001\uff0c\u3002]/;
+
+  function isAsciiUpper(ch) {
+    return ch >= 'A' && ch <= 'Z';
+  }
+
+  function isAsciiLower(ch) {
+    return ch >= 'a' && ch <= 'z';
+  }
+
+  function isAsciiDigit(ch) {
+    return ch >= '0' && ch <= '9';
+  }
+
+  function isAsciiLetter(ch) {
+    return isAsciiUpper(ch) || isAsciiLower(ch);
+  }
+
+  function isSearchSeparator(ch) {
+    return !ch || SEARCH_SEPARATOR_RE.test(ch);
+  }
+
+  function computeWordBoundaries(text) {
+    const len = text.length;
+    const boundaries = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const ch = text[i];
+      if (isSearchSeparator(ch)) {
+        boundaries[i] = false;
+        continue;
+      }
+      if (i === 0) {
+        boundaries[i] = true;
+        continue;
+      }
+      const prev = text[i - 1];
+      const next = i + 1 < len ? text[i + 1] : '';
+      if (isSearchSeparator(prev)) {
+        boundaries[i] = true;
+      } else if (isAsciiLower(prev) && isAsciiUpper(ch)) {
+        boundaries[i] = true;
+      } else if (isAsciiUpper(prev) && isAsciiUpper(ch) && isAsciiLower(next)) {
+        boundaries[i] = true;
+      } else if (!isAsciiDigit(prev) && isAsciiDigit(ch)) {
+        boundaries[i] = true;
+      } else if (isAsciiDigit(prev) && isAsciiLetter(ch)) {
+        boundaries[i] = true;
+      } else if (prev.charCodeAt(0) > 127 && (isAsciiLetter(ch) || isAsciiDigit(ch))) {
+        boundaries[i] = true;
+      } else {
+        boundaries[i] = false;
+      }
+    }
+    return boundaries;
+  }
+
+  function findBestSubsequence(lowerText, compactQuery, boundaries, requireBoundary) {
+    const m = compactQuery.length;
+    const n = lowerText.length;
+    if (m === 0 || m > n) return null;
+
+    let prevBest = new Array(n).fill(-1);
+    const firstCh = compactQuery[0];
+    for (let i = 0; i < n; i++) {
+      if (lowerText[i] === firstCh && (!requireBoundary || boundaries[i])) {
+        prevBest[i] = i;
+      }
+    }
+
+    for (let k = 1; k < m; k++) {
+      const ch = compactQuery[k];
+      const curBest = new Array(n).fill(-1);
+      let prefixBest = -1;
+      for (let i = 0; i < n; i++) {
+        if (lowerText[i] === ch) {
+          if (requireBoundary) {
+            let bestStart = -1;
+            if (i > 0 && prevBest[i - 1] !== -1) {
+              bestStart = prevBest[i - 1];
+            }
+            if (boundaries[i] && prefixBest !== -1 && prefixBest > bestStart) {
+              bestStart = prefixBest;
+            }
+            curBest[i] = bestStart;
+          } else if (prefixBest !== -1) {
+            curBest[i] = prefixBest;
+          }
+        }
+        if (prevBest[i] > prefixBest) {
+          prefixBest = prevBest[i];
+        }
+      }
+      prevBest = curBest;
+    }
+
+    let bestSpan = Infinity;
+    let bestStart = Infinity;
+    for (let i = 0; i < n; i++) {
+      const start = prevBest[i];
+      if (start !== -1) {
+        const span = i - start + 1;
+        if (span < bestSpan || (span === bestSpan && start < bestStart)) {
+          bestSpan = span;
+          bestStart = start;
+        }
+      }
+    }
+
+    return bestSpan === Infinity ? null : { start: bestStart, span: bestSpan };
+  }
+
+  function computeWithinTierScore(queryLen, span, start, targetLen) {
+    const compactness = queryLen / Math.max(span, queryLen);
+    const offsetScore = 1 / (1 + start * 0.25);
+    const coverage = queryLen / Math.max(targetLen, queryLen);
+    return compactness * 200 + offsetScore * 120 + coverage * 80;
+  }
+
+  function scoreSearchField(rawText, normalizedQuery, compactQuery) {
+    if (typeof rawText !== 'string') return 0;
+    const trimmedText = rawText.trim();
+    if (!trimmedText) return 0;
+
+    const normalizedText = trimmedText.replace(/\s+/g, ' ').toLowerCase();
+    const targetLen = normalizedText.length;
+
+    if (normalizedText === normalizedQuery) {
+      return SEARCH_TIER_EXACT + computeWithinTierScore(normalizedQuery.length, targetLen, 0, targetLen);
+    }
+
+    if (normalizedText.startsWith(normalizedQuery)) {
+      return (
+        SEARCH_TIER_PREFIX +
+        computeWithinTierScore(normalizedQuery.length, normalizedQuery.length, 0, targetLen)
+      );
+    }
+
+    const lowerText = trimmedText.toLowerCase();
+    const boundaries = computeWordBoundaries(trimmedText);
+    const boundaryMatch = findBestSubsequence(lowerText, compactQuery, boundaries, true);
+    if (boundaryMatch) {
+      return (
+        SEARCH_TIER_BOUNDARY +
+        computeWithinTierScore(compactQuery.length, boundaryMatch.span, boundaryMatch.start, trimmedText.length)
+      );
+    }
+
+    const subIdx = normalizedText.indexOf(normalizedQuery);
+    if (subIdx !== -1) {
+      return (
+        SEARCH_TIER_SUBSTRING +
+        computeWithinTierScore(normalizedQuery.length, normalizedQuery.length, subIdx, targetLen)
+      );
+    }
+
+    const subseqMatch = findBestSubsequence(lowerText, compactQuery, boundaries, false);
+    if (subseqMatch) {
+      return (
+        SEARCH_TIER_SUBSEQUENCE +
+        computeWithinTierScore(compactQuery.length, subseqMatch.span, subseqMatch.start, trimmedText.length)
+      );
+    }
+
+    return 0;
+  }
+
+  function scoreShortcutItem(item, query) {
+    if (!item || typeof query !== 'string') return 0;
+    const trimmed = query.trim();
+    if (!trimmed) return 0;
+    const normalizedQuery = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const compactQuery = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (!compactQuery) return 0;
+
+    const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
+    const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+    const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+
+    return nameScore >= urlScore ? nameScore : urlScore;
+  }
+
+  function filterAndRankItems(items, query) {
+    if (!Array.isArray(items)) return [];
+    const trimmed = typeof query === 'string' ? query.trim() : '';
+    if (!trimmed) return items;
+
+    const normalizedQuery = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const compactQuery = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (!compactQuery) return items;
+
+    const scored = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
+      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+      const score = nameScore >= urlScore ? nameScore : urlScore;
+      if (score > 0) {
+        scored.push({ item, score, index: i });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.index - b.index);
+    return scored.map((entry) => entry.item);
+  }
+
   function mountPanel(container, options) {
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
@@ -154,7 +367,7 @@
       pinned: false,
       filePicking: false,
       searchFocused: false,
-      regDraft: null, // { fileName, skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
+      regDraft: null, // { skippedKeys, entries: [{ selected, name, url, scope, exists, iconType, iconValue }] }
       toast: ''
     };
 
@@ -283,7 +496,6 @@
           };
         });
         state.regDraft = {
-          fileName: file.name || 'protocols.reg',
           skippedKeys: parsed.skippedKeys || 0,
           entries
         };
@@ -394,6 +606,39 @@
       }
     }
 
+    function mountToast(body) {
+      toastEl = createToastEl();
+      body.appendChild(toastEl);
+      renderToastOnly();
+    }
+
+    function returnToList(options) {
+      const cfg = options || {};
+      state.view = 'list';
+      state.editingId = null;
+      state.confirmDelete = false;
+      state.regDraft = null;
+      if (cfg.resetActiveIndex) {
+        state.activeIndex = 0;
+      }
+      if (cfg.toast) {
+        showToast(cfg.toast);
+      }
+      render();
+      if (cfg.focus) {
+        focusPrimary();
+      }
+    }
+
+    function syncLayoutButton(btn) {
+      if (!btn) return;
+      const isGrid = state.settings.layout === 'grid';
+      const layoutLabel = isGrid ? '切换为列表视图' : '切换为网格视图';
+      btn.textContent = isGrid ? '☰' : '⊞';
+      btn.title = layoutLabel;
+      btn.setAttribute('aria-label', layoutLabel);
+    }
+
     function triggerDirectProtocolInPage(url) {
       const a = document.createElement('a');
       a.href = url;
@@ -477,23 +722,13 @@
         backBtn.title = '返回';
         backBtn.setAttribute('aria-label', '返回');
         backBtn.addEventListener('click', () => {
-          state.view = 'list';
-          state.editingId = null;
-          state.confirmDelete = false;
-          state.regDraft = null;
-          render();
+          returnToList();
         });
         actions.appendChild(backBtn);
       } else {
-        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
-        const layoutBtn = el(
-          'button',
-          'ql-icon-btn',
-          state.settings.layout === 'grid' ? '☰' : '⊞'
-        );
+        const layoutBtn = el('button', 'ql-icon-btn');
         layoutBtn.type = 'button';
-        layoutBtn.title = layoutLabel;
-        layoutBtn.setAttribute('aria-label', layoutLabel);
+        syncLayoutButton(layoutBtn);
         layoutBtn.addEventListener('click', () => {
           runSafe(async () => {
             const nextLayout = state.settings.layout === 'grid' ? 'list' : 'grid';
@@ -547,11 +782,7 @@
     }
 
     function getFilteredItems() {
-      const kw = state.search.trim().toLowerCase();
-      if (!kw) return state.items;
-      return state.items.filter(
-        (x) => x.name.toLowerCase().includes(kw) || x.url.toLowerCase().includes(kw)
-      );
+      return filterAndRankItems(state.items, state.search);
     }
 
     function clearStaleSearch() {
@@ -714,12 +945,45 @@
       renderItemsContainer(itemsHost);
       body.appendChild(itemsHost);
 
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
 
       frag.appendChild(body);
       return frag;
+    }
+
+    function renderShortcutItems(filtered, canDragSort, containerClass, prefix, buildLabelNode) {
+      const wrapper = el('div', containerClass);
+      filtered.forEach((item, idx) => {
+        const isActive = idx === state.activeIndex;
+        const itemEl = el('div', prefix + (isActive ? ' is-active' : ''));
+        if (canDragSort) bindDragSort(itemEl, item.id);
+
+        const launchBtn = el('button', prefix + '-launch');
+        launchBtn.type = 'button';
+        launchBtn.title = item.name + '\n' + item.url;
+        if (isActive) launchBtn.setAttribute('aria-current', 'true');
+        launchBtn.addEventListener('click', () => handleLaunch(item));
+
+        launchBtn.appendChild(createAvatarNode(item, protocol));
+        launchBtn.appendChild(buildLabelNode(item));
+        itemEl.appendChild(launchBtn);
+
+        const editBtn = el('button', prefix + '-edit', '✎');
+        editBtn.type = 'button';
+        editBtn.title = '编辑 ' + item.name;
+        editBtn.setAttribute('aria-label', '编辑 ' + item.name);
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.view = 'form';
+          state.editingId = item.id;
+          state.confirmDelete = false;
+          render();
+        });
+        itemEl.appendChild(editBtn);
+
+        wrapper.appendChild(itemEl);
+      });
+      return wrapper;
     }
 
     function renderItemsContainer(host) {
@@ -784,77 +1048,23 @@
         state.activeIndex = filtered.length - 1;
       }
 
-      if (state.settings.layout === 'list') {
-        const list = el('div', 'ql-list');
-        filtered.forEach((item, idx) => {
-          const isActive = idx === state.activeIndex;
-          const row = el('div', 'ql-row' + (isActive ? ' is-active' : ''));
-          if (canDragSort) bindDragSort(row, item.id);
-
-          const launchBtn = el('button', 'ql-row-launch');
-          launchBtn.type = 'button';
-          launchBtn.title = item.name + '\n' + item.url;
-          if (isActive) launchBtn.setAttribute('aria-current', 'true');
-          launchBtn.addEventListener('click', () => handleLaunch(item));
-
-          launchBtn.appendChild(createAvatarNode(item, protocol));
-
-          const info = el('span', 'ql-row-info');
-          info.appendChild(el('span', 'ql-row-name', item.name));
-          info.appendChild(el('span', 'ql-row-url', item.url));
-          launchBtn.appendChild(info);
-          row.appendChild(launchBtn);
-
-          const editBtn = el('button', 'ql-row-edit', '✎');
-          editBtn.type = 'button';
-          editBtn.title = '编辑 ' + item.name;
-          editBtn.setAttribute('aria-label', '编辑 ' + item.name);
-          editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            state.view = 'form';
-            state.editingId = item.id;
-            state.confirmDelete = false;
-            render();
-          });
-          row.appendChild(editBtn);
-
-          list.appendChild(row);
-        });
-        host.appendChild(list);
-      } else {
-        const grid = el('div', 'ql-grid');
-        filtered.forEach((item, idx) => {
-          const isActive = idx === state.activeIndex;
-          const card = el('div', 'ql-card' + (isActive ? ' is-active' : ''));
-          if (canDragSort) bindDragSort(card, item.id);
-
-          const launchBtn = el('button', 'ql-card-launch');
-          launchBtn.type = 'button';
-          launchBtn.title = item.name + '\n' + item.url;
-          if (isActive) launchBtn.setAttribute('aria-current', 'true');
-          launchBtn.addEventListener('click', () => handleLaunch(item));
-
-          launchBtn.appendChild(createAvatarNode(item, protocol));
-          launchBtn.appendChild(el('span', 'ql-card-name', item.name));
-          card.appendChild(launchBtn);
-
-          const editBtn = el('button', 'ql-card-edit', '✎');
-          editBtn.type = 'button';
-          editBtn.title = '编辑 ' + item.name;
-          editBtn.setAttribute('aria-label', '编辑 ' + item.name);
-          editBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            state.view = 'form';
-            state.editingId = item.id;
-            state.confirmDelete = false;
-            render();
-          });
-          card.appendChild(editBtn);
-
-          grid.appendChild(card);
-        });
-        host.appendChild(grid);
-      }
+      const isList = state.settings.layout === 'list';
+      host.appendChild(
+        renderShortcutItems(
+          filtered,
+          canDragSort,
+          isList ? 'ql-list' : 'ql-grid',
+          isList ? 'ql-row' : 'ql-card',
+          isList
+            ? (item) => {
+                const info = el('span', 'ql-row-info');
+                info.appendChild(el('span', 'ql-row-name', item.name));
+                info.appendChild(el('span', 'ql-row-url', item.url));
+                return info;
+              }
+            : (item) => el('span', 'ql-card-name', item.name)
+        )
+      );
     }
 
     function renderFormView() {
@@ -1058,31 +1268,24 @@
       const rightGroup = el('div', 'ql-form-footer-group');
 
       if (existing) {
-        const upBtn = el('button', 'ql-btn is-sm', '↑');
-        upBtn.type = 'button';
-        upBtn.title = '前移一位';
-        upBtn.setAttribute('aria-label', '前移一位');
-        upBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const oldIdx = state.items.findIndex((x) => x.id === existing.id);
-            state.items = await store.moveItem(existing.id, -1);
-            const newIdx = state.items.findIndex((x) => x.id === existing.id);
-            showToast(newIdx === oldIdx ? '已在最前位置' : '已前移一位');
+        function createMoveButton(symbol, label, delta, boundaryMsg, movedMsg) {
+          const btn = el('button', 'ql-btn is-sm', symbol);
+          btn.type = 'button';
+          btn.title = label;
+          btn.setAttribute('aria-label', label);
+          btn.addEventListener('click', () => {
+            runSafe(async () => {
+              const oldIdx = state.items.findIndex((x) => x.id === existing.id);
+              state.items = await store.moveItem(existing.id, delta);
+              const newIdx = state.items.findIndex((x) => x.id === existing.id);
+              showToast(newIdx === oldIdx ? boundaryMsg : movedMsg);
+            });
           });
-        });
+          return btn;
+        }
 
-        const downBtn = el('button', 'ql-btn is-sm', '↓');
-        downBtn.type = 'button';
-        downBtn.title = '后移一位';
-        downBtn.setAttribute('aria-label', '后移一位');
-        downBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            const oldIdx = state.items.findIndex((x) => x.id === existing.id);
-            state.items = await store.moveItem(existing.id, 1);
-            const newIdx = state.items.findIndex((x) => x.id === existing.id);
-            showToast(newIdx === oldIdx ? '已在最后位置' : '已后移一位');
-          });
-        });
+        const upBtn = createMoveButton('↑', '前移一位', -1, '已在最前位置', '已前移一位');
+        const downBtn = createMoveButton('↓', '后移一位', 1, '已在最后位置', '已后移一位');
 
         const delBtn = el('button', 'ql-btn is-sm is-danger', state.confirmDelete ? '确认删除' : '删除');
         delBtn.type = 'button';
@@ -1095,11 +1298,7 @@
           runSafe(async () => {
             state.items = await store.removeItem(existing.id);
             clearStaleSearch();
-            state.view = 'list';
-            state.editingId = null;
-            state.confirmDelete = false;
-            showToast('已删除');
-            render();
+            returnToList({ toast: '已删除' });
           });
         });
 
@@ -1111,10 +1310,7 @@
       const cancelBtn = el('button', 'ql-btn', '取消');
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', () => {
-        state.view = 'list';
-        state.editingId = null;
-        state.confirmDelete = false;
-        render();
+        returnToList();
       });
 
       const saveBtn = el('button', 'ql-btn is-primary', '保存');
@@ -1161,20 +1357,18 @@
             iconType: formState.iconType,
             iconValue: activeIconValue
           };
+          let toastMsg;
           if (existing) {
             const res = await store.updateItem(existing.id, payload);
             state.items = res.items;
             clearStaleSearch();
-            showToast('已更新 ' + name);
+            toastMsg = '已更新 ' + name;
           } else {
             const res = await store.addItem(payload);
             state.items = res.items;
-            showToast('已添加 ' + name);
+            toastMsg = '已添加 ' + name;
           }
-          state.view = 'list';
-          state.editingId = null;
-          state.confirmDelete = false;
-          render();
+          returnToList({ toast: toastMsg });
         } catch (err) {
           errorText.textContent = err.message || '保存失败';
           errorText.classList.remove('ql-hidden');
@@ -1182,9 +1376,7 @@
       });
 
       body.appendChild(form);
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
 
       setTimeout(() => nameInput.focus(), 20);
       return body;
@@ -1212,6 +1404,14 @@
         wrap.appendChild(field);
       }
 
+      function createSettingSaver(key) {
+        return async (val) => {
+          state.settings = await store.saveSettings({ [key]: val });
+          notifySettings();
+          render();
+        };
+      }
+
       addSegField(
         '边缘停靠位置（也可直接上下拖动拉手）',
         [
@@ -1219,11 +1419,7 @@
           { value: 'left', label: '靠左边缘' }
         ],
         state.settings.side,
-        async (val) => {
-          state.settings = await store.saveSettings({ side: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('side'),
         true
       );
 
@@ -1234,11 +1430,7 @@
           { value: false, label: '仅点击展开' }
         ],
         state.settings.hoverOpen,
-        async (val) => {
-          state.settings = await store.saveSettings({ hoverOpen: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('hoverOpen'),
         true
       );
 
@@ -1250,11 +1442,7 @@
           { value: 'dark', label: '深色' }
         ],
         state.settings.theme,
-        async (val) => {
-          state.settings = await store.saveSettings({ theme: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('theme'),
         false
       );
 
@@ -1265,28 +1453,22 @@
           { value: 'relay', label: '同源中转（自动返回）' }
         ],
         state.settings.launchMode,
-        async (val) => {
-          state.settings = await store.saveSettings({ launchMode: val });
-          notifySettings();
-          render();
-        },
+        createSettingSaver('launchMode'),
         true
       );
 
-      if (state.settings.launchMode === 'relay') {
-        const resetRow = el('div', 'ql-btn-wrap');
-        const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
-        resetBtn.type = 'button';
-        resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
-        resetBtn.addEventListener('click', () => {
-          runSafe(async () => {
-            await store.clearKnownSchemes();
-            showToast('已重置授权记录，下次打开协议将停留引导勾选');
-          });
+      const resetRow = el('div', 'ql-btn-wrap');
+      const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
+      resetBtn.type = 'button';
+      resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
+      resetBtn.addEventListener('click', () => {
+        runSafe(async () => {
+          await store.clearKnownSchemes();
+          showToast('已重置授权记录，下次打开协议将停留引导勾选');
         });
-        resetRow.appendChild(resetBtn);
-        wrap.appendChild(resetRow);
-      }
+      });
+      resetRow.appendChild(resetBtn);
+      wrap.appendChild(resetRow);
 
       wrap.appendChild(el('div', 'ql-divider'));
 
@@ -1432,14 +1614,12 @@
       const tipText =
         state.settings.launchMode === 'relay'
           ? '同源中转模式：每种协议全站只需勾选一次“始终允许”，之后拉起软件约 1 秒自动关闭中转页并切回原网页。'
-          : '原页直连模式（默认）：在网页边缘点击直接拉起软件，绝不新开标签页、浏览器保持原网页。如希望跨网站只确认一次，可切至“同源中转”。';
+          : '原页直连模式（默认）：在网页边缘点击直接拉起软件，绝不新开标签页、浏览器保持原网页；通过工具栏弹窗或独立标签页启动自定义协议时仍会使用同源中转页。如希望跨网站只确认一次，可切至“同源中转”。';
       const tip = el('div', 'ql-tip-box', tipText);
       wrap.appendChild(tip);
 
       body.appendChild(wrap);
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
       return body;
     }
 
@@ -1555,9 +1735,7 @@
       const cancelBtn = el('button', 'ql-btn', '取消');
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', () => {
-        state.regDraft = null;
-        state.view = 'list';
-        render();
+        returnToList();
       });
 
       submitBtn = el('button', 'ql-btn is-primary', '导入所选');
@@ -1586,10 +1764,7 @@
         runSafe(async () => {
           const res = await store.addItemsBatch(chosen);
           state.items = res.items;
-          state.regDraft = null;
-          state.view = 'list';
-          showToast(`已从 .reg 导入 ${res.added.length} 个快捷方式`);
-          render();
+          returnToList({ toast: `已从 .reg 导入 ${res.added.length} 个快捷方式` });
         });
       });
 
@@ -1600,9 +1775,7 @@
       wrap.appendChild(footer);
 
       body.appendChild(wrap);
-      toastEl = createToastEl();
-      body.appendChild(toastEl);
-      renderToastOnly();
+      mountToast(body);
       return body;
     }
 
@@ -1629,12 +1802,7 @@
         render();
         return;
       }
-      if (layoutBtnRef) {
-        const layoutLabel = state.settings.layout === 'grid' ? '切换为列表视图' : '切换为网格视图';
-        layoutBtnRef.textContent = state.settings.layout === 'grid' ? '☰' : '⊞';
-        layoutBtnRef.title = layoutLabel;
-        layoutBtnRef.setAttribute('aria-label', layoutLabel);
-      }
+      syncLayoutButton(layoutBtnRef);
       renderItemsContainer(itemsHostRef);
     }
 
@@ -1659,13 +1827,7 @@
 
     function handleEscape() {
       if (state.view !== 'list') {
-        state.view = 'list';
-        state.editingId = null;
-        state.confirmDelete = false;
-        state.regDraft = null;
-        state.activeIndex = 0;
-        render();
-        focusPrimary();
+        returnToList({ resetActiveIndex: true, focus: true });
         return true;
       }
       if (state.search.trim()) {
@@ -1750,8 +1912,10 @@
   global.QLDock = global.QLDock || {};
   global.QLDock.mountPanel = mountPanel;
   global.QLDock.resolveAutoFaviconUrl = resolveAutoFaviconUrl;
+  global.QLDock.scoreShortcutItem = scoreShortcutItem;
+  global.QLDock.filterAndRankItems = filterAndRankItems;
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { mountPanel, resolveAutoFaviconUrl };
+    module.exports = { mountPanel, resolveAutoFaviconUrl, scoreShortcutItem, filterAndRankItems };
   }
 })(globalThis);

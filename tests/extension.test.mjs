@@ -500,7 +500,7 @@ test('background.js closeLauncherTab：仅在中转页处于焦点时激活 open
   assert.deepEqual(removedTabs, [210, 211, 212]);
 });
 
-function runLauncherEnv({ search, knownSchemes = {} }) {
+function runLauncherEnv({ search, knownSchemes = {}, silentSendMessage = false }) {
   const { mockChrome, storageData } = createMockChrome();
   if (Object.keys(knownSchemes).length > 0) {
     storageData.qldock_known_schemes_v1 = { ...knownSchemes };
@@ -508,9 +508,14 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
   globalThis.chrome = mockChrome;
 
   const sentMessages = [];
+  const pendingCallbacks = [];
   const origSendMessage = mockChrome.runtime.sendMessage.bind(mockChrome.runtime);
   mockChrome.runtime.sendMessage = (msg, cb) => {
     sentMessages.push({ ...msg });
+    if (silentSendMessage) {
+      if (cb) pendingCallbacks.push(cb);
+      return;
+    }
     origSendMessage(msg, cb);
   };
 
@@ -545,6 +550,7 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
     retryBtn: makeElement(''),
     markKnownBtn: makeElement('none'),
     pauseBtn: makeElement('none'),
+    revokeKnownBtn: makeElement('none'),
     closeBtn: makeElement('')
   };
 
@@ -592,12 +598,14 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
   };
 
   let windowClosed = false;
+  let windowCloseCount = 0;
   const windowObj = {
     location: { search, href: '' },
     chrome: mockChrome,
     QLDock: { protocol, store },
     close() {
       windowClosed = true;
+      windowCloseCount += 1;
     }
   };
 
@@ -617,8 +625,10 @@ function runLauncherEnv({ search, knownSchemes = {} }) {
     windowObj,
     storageData,
     sentMessages,
+    pendingCallbacks,
     advanceTime,
-    isWindowClosed: () => windowClosed
+    isWindowClosed: () => windowClosed,
+    getWindowCloseCount: () => windowCloseCount
   };
 }
 
@@ -1322,6 +1332,7 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this.listeners = new Map();
       this._textContent = '';
       this.shadowRoot = null;
+      this.activeElement = null;
       this.offsetHeightReads = 0;
       this.mockOffsetHeight = 0;
     }
@@ -1342,6 +1353,10 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this._textContent = String(v ?? '');
       if (this._textContent === '') {
         this.children = [];
+        const root = this._getRootNode();
+        if (root && root.activeElement && !root.contains(root.activeElement)) {
+          root.activeElement = null;
+        }
       }
     }
     get offsetHeight() {
@@ -1367,11 +1382,41 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this.children.push(child);
       return child;
     }
+    _getRootNode() {
+      let cur = this;
+      while (cur.parentNode) cur = cur.parentNode;
+      return cur;
+    }
+    contains(node) {
+      if (!node) return false;
+      if (node === this) return true;
+      return this.children.some((c) => c.contains(node));
+    }
+    focus() {
+      const root = this._getRootNode();
+      if (root && root.tagName === '#SHADOW-ROOT') {
+        root.activeElement = this;
+      }
+      this.dispatchEvent({ type: 'focus', bubbles: false });
+      this.dispatchEvent({ type: 'focusin', bubbles: true });
+    }
+    blur() {
+      const root = this._getRootNode();
+      if (root && root.activeElement === this) {
+        root.activeElement = null;
+      }
+      this.dispatchEvent({ type: 'blur', bubbles: false });
+      this.dispatchEvent({ type: 'focusout', bubbles: true, relatedTarget: null });
+    }
     remove() {
       if (this.parentNode) {
+        const root = this._getRootNode();
         const idx = this.parentNode.children.indexOf(this);
         if (idx >= 0) this.parentNode.children.splice(idx, 1);
         this.parentNode = null;
+        if (root && root.activeElement && !root.contains(root.activeElement)) {
+          root.activeElement = null;
+        }
       }
     }
     attachShadow() {
@@ -1389,8 +1434,14 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       if (idx >= 0) arr.splice(idx, 1);
     }
     dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+      ev.stopPropagation = ev.stopPropagation || (() => { ev.propagationStopped = true; });
       const arr = this.listeners.get(ev.type) || [];
       for (const fn of arr.slice()) fn(ev);
+      if (ev.bubbles && !ev.propagationStopped && this.parentNode) {
+        this.parentNode.dispatchEvent(ev);
+      }
     }
     querySelector(sel) {
       return this.querySelectorAll(sel)[0] || null;
@@ -1438,6 +1489,10 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       if (!arr) return;
       const idx = arr.indexOf(fn);
       if (idx >= 0) arr.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const arr = docListeners.get(ev.type) || [];
+      for (const fn of arr.slice()) fn(ev);
     }
   };
 
@@ -1557,6 +1612,7 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
 
   return {
     sandbox,
+    mockDocument,
     mockChrome,
     storageData,
     storageReads,
@@ -1754,6 +1810,81 @@ test('content/dock.js 抽屉关闭时 window resize 不读取 drawer.offsetHeigh
   assert.ok(harness.drawer.style.top.endsWith('px'));
 });
 
+test('content/dock.js positionDrawer() 在短视口与极端 topPercent（8% / 88%）下将抽屉钳位在视口安全区内', async () => {
+  const vh = 500;
+  const mockHeight = 460;
+  const expectedEstHeight = Math.min(520, Math.round(vh * 0.82), Math.max(mockHeight, 260)); // 410
+  const maxOffset = vh - expectedEstHeight - 12; // 78
+
+  // 极端顶部：topPercent = 8
+  const topHarness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 8,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await topHarness.settle();
+  topHarness.sandbox.innerHeight = vh;
+  topHarness.drawer.mockOffsetHeight = mockHeight;
+  topHarness.handleHit.dispatchEvent({ type: 'click' });
+  await topHarness.settle();
+
+  const topPx = parseInt(topHarness.drawer.style.top, 10);
+  assert.ok(Number.isFinite(topPx) && topPx >= 12, `期望 top >= 12，实际 ${topHarness.drawer.style.top}`);
+  assert.ok(topPx <= maxOffset, `期望 top <= ${maxOffset}，实际 ${topHarness.drawer.style.top}`);
+  assert.equal(topHarness.drawer.style.bottom, 'auto');
+
+  // 极端底部：topPercent = 88
+  const bottomHarness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 88,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await bottomHarness.settle();
+  bottomHarness.sandbox.innerHeight = vh;
+  bottomHarness.drawer.mockOffsetHeight = mockHeight;
+  bottomHarness.handleHit.dispatchEvent({ type: 'click' });
+  await bottomHarness.settle();
+
+  const bottomPx = parseInt(bottomHarness.drawer.style.bottom, 10);
+  assert.ok(Number.isFinite(bottomPx) && bottomPx >= 12, `期望 bottom >= 12，实际 ${bottomHarness.drawer.style.bottom}`);
+  assert.ok(bottomPx <= maxOffset, `期望 bottom <= ${maxOffset}，实际 ${bottomHarness.drawer.style.bottom}`);
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+
+  // 中下部短视口上限钳位：topPercent = 56 时不应超过 vh - estHeight - 12
+  await new Promise((resolve) => {
+    bottomHarness.mockChrome.storage.local.set(
+      {
+        qldock_settings_v1: {
+          side: 'right',
+          topPercent: 56,
+          hoverOpen: true,
+          theme: 'auto',
+          hiddenHosts: []
+        }
+      },
+      resolve
+    );
+  });
+  await bottomHarness.settle();
+  const clampedBottomPx = parseInt(bottomHarness.drawer.style.bottom, 10);
+  assert.equal(clampedBottomPx, maxOffset);
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+});
+
 test('content/dock.js 未挂载标签页响应外部 qldock_settings_v1 更新且不读取 qldock_items_v1', async () => {
   const harness = createDockTestHarness({
     hostname: 'example.com',
@@ -1850,6 +1981,13 @@ test('content/dock.js 悬停意图在 100ms 延迟期间立即预挂载面板并
 
 test('shared/styles.js：包含无障碍 focus-visible、抽屉 visibility、scroll-padding-bottom 与激活高亮样式', () => {
   const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  const dockWrapMatch = PANEL_CSS.match(/\.ql-dock-wrap\s*\{([^}]*)\}/);
+  assert.ok(dockWrapMatch, '.ql-dock-wrap 规则块应存在');
+  assert.doesNotMatch(
+    dockWrapMatch[1],
+    /transform\s*:/i,
+    '.ql-dock-wrap 严禁设置 transform，否则会破坏后代 position: fixed 定位'
+  );
   assert.match(PANEL_CSS, /\.ql-dock-drawer\s*\{[^}]*visibility:\s*hidden/s);
   assert.match(PANEL_CSS, /\.ql-dock-wrap\.is-open\s+\.ql-dock-drawer\s*\{[^}]*visibility:\s*visible/s);
   assert.match(PANEL_CSS, /\.ql-body\s*\{[^}]*scroll-padding-bottom:\s*\d+px/s);
@@ -1959,22 +2097,29 @@ function createMiniDom() {
     removeAttribute(k) {
       this.attributes.delete(k);
     }
-    addEventListener(type, fn) {
+    addEventListener(type, fn, options) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type).push({ fn, once: Boolean(options && options.once) });
     }
     removeEventListener(type, fn) {
       const list = this.listeners.get(type);
       if (!list) return;
-      const idx = list.indexOf(fn);
+      const idx = list.findIndex((entry) => entry.fn === fn);
       if (idx >= 0) list.splice(idx, 1);
     }
     dispatchEvent(event) {
       event.target = event.target || this;
       event.preventDefault = event.preventDefault || (() => { event.defaultPrevented = true; });
       event.stopPropagation = event.stopPropagation || (() => { event.propagationStopped = true; });
-      const list = this.listeners.get(event.type) || [];
-      for (const fn of [...list]) fn(event);
+      const list = this.listeners.get(event.type);
+      if (list) {
+        for (const entry of [...list]) {
+          const idx = list.indexOf(entry);
+          if (idx < 0) continue;
+          if (entry.once) list.splice(idx, 1);
+          entry.fn(event);
+        }
+      }
       if (event.bubbles && !event.propagationStopped && this.parentNode) {
         this.parentNode.dispatchEvent(event);
       }
@@ -2060,15 +2205,30 @@ function createMiniDom() {
   const win = {
     innerHeight: 800,
     location: { hostname: 'example.com' },
-    addEventListener(type, fn) {
+    addEventListener(type, fn, options) {
       if (!winListeners.has(type)) winListeners.set(type, []);
-      winListeners.get(type).push(fn);
+      winListeners.get(type).push({ fn, once: Boolean(options && options.once) });
     },
     removeEventListener(type, fn) {
       const list = winListeners.get(type);
       if (!list) return;
-      const idx = list.indexOf(fn);
+      const idx = list.findIndex((entry) => entry.fn === fn);
       if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      event.target = event.target || win;
+      event.preventDefault = event.preventDefault || (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation || (() => { event.propagationStopped = true; });
+      const list = winListeners.get(event.type);
+      if (list) {
+        for (const entry of [...list]) {
+          const idx = list.indexOf(entry);
+          if (idx < 0) continue;
+          if (entry.once) list.splice(idx, 1);
+          entry.fn(event);
+        }
+      }
+      return !event.defaultPrevented;
     }
   };
 
@@ -2076,7 +2236,8 @@ function createMiniDom() {
     doc,
     win,
     MiniElement,
-    getActiveElement: () => activeElement
+    getActiveElement: () => activeElement,
+    getWinListenerCount: (type) => (winListeners.get(type) || []).length
   };
 }
 
@@ -2271,6 +2432,1038 @@ test('dock.js：原生 button 拉手、关闭态 drawer inert、键盘展开聚�
   assert.equal(drawer.inert, true);
   assert.equal(handle.getAttribute('aria-expanded'), 'false');
   assert.equal(getActiveElement(), handle);
+});
+
+test('content/dock.js 实时焦点检测：面板重渲染分离已聚焦按钮后允许悬停自动关闭，聚焦保留在抽屉内时阻止关闭', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  // 打开抽屉并等待面板渲染完成
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 1. 抽屉内控件保持聚焦时，mouseleave 不应自动关闭（保留键盘 Tab 导航行为）
+  const headerBtns = harness.drawer.querySelectorAll('.ql-icon-btn');
+  assert.ok(headerBtns.length >= 2);
+  const layoutBtn = headerBtns[1];
+  layoutBtn.focus();
+  assert.equal(harness.shadow.activeElement, layoutBtn);
+  harness.drawer.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(360);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 2. 模拟点击触发 shared/panel.js render()：panel.textContent = '' 分离旧按钮且不派发 focusout
+  const panelEl = harness.drawer.querySelector('.ql-panel');
+  assert.ok(panelEl);
+  // 即使极端情况下 shadow.activeElement 仍指向已分离节点，drawer.contains(active) 也会返回 false
+  const staleBtn = layoutBtn;
+  panelEl.textContent = '';
+  harness.shadow.activeElement = staleBtn;
+  assert.equal(harness.drawer.contains(staleBtn), false);
+
+  harness.drawer.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(360);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+});
+
+test('content/dock.js 关闭悬停展开（hoverOpen: false）时重复触发 scheduleClose 不泄漏旧关闭定时器', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: false,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  // 点击展开抽屉
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 连续两次经过/离开拉手，随后进入抽屉：旧的 closeTimer 必须被清除，抽屉应保持打开
+  harness.handleHit.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(120);
+  harness.handleHit.dispatchEvent({ type: 'mouseenter' });
+  harness.handleHit.dispatchEvent({ type: 'mouseleave' });
+  // 再额外连续调用一次 mouseleave 验证 scheduleClose 自身也会先清理已有 closeTimer
+  harness.handleHit.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(100);
+  harness.drawer.dispatchEvent({ type: 'mouseenter' });
+
+  await harness.settle(380);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+});
+
+test('content/dock.js onLaunched 450ms 自动关闭可被锁定、聚焦、悬停或拖拽取消', async () => {
+  let capturedOpts = null;
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    },
+    mountPanelSpy(container, options, origMountPanel) {
+      capturedOpts = options;
+      return origMountPanel(container, options);
+    }
+  });
+  await harness.settle();
+
+  // 1. 无干预时，onLaunched 后 450ms 自动关闭
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  capturedOpts.onLaunched();
+  await harness.settle(500);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+
+  // 2. 450ms 内锁定（钉住）应取消关闭定时器并保持展开
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  capturedOpts.onLaunched();
+  await harness.settle(100);
+  capturedOpts.onLockChange(true);
+  await harness.settle(420);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  capturedOpts.onLockChange(false);
+
+  // 3. 450ms 内抽屉内控件获得焦点应取消关闭定时器并保持展开
+  capturedOpts.onLaunched();
+  await harness.settle(100);
+  const focusBtn = harness.drawer.querySelector('.ql-icon-btn');
+  assert.ok(focusBtn);
+  focusBtn.focus();
+  await harness.settle(420);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  focusBtn.blur();
+
+  // 4. 450ms 内开始拖拽拉手应取消关闭定时器并保持展开
+  capturedOpts.onLaunched();
+  await harness.settle(100);
+  harness.handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 300 });
+  await harness.settle(420);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+});
+
+test('content/dock.js 拖拽期间全屏或 hiddenHosts 隐藏时立即中止拖拽且不保存位置', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  let settingsWriteCount = 0;
+  const origSet = harness.mockChrome.storage.local.set;
+  harness.mockChrome.storage.local.set = (payload, cb) => {
+    if (Object.prototype.hasOwnProperty.call(payload, 'qldock_settings_v1')) {
+      settingsWriteCount += 1;
+    }
+    return origSet(payload, cb);
+  };
+
+  // 1. 开始拖拽并移动，随后进入全屏隐藏
+  harness.handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 300 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 380 });
+  const topBeforeFullscreen = harness.handleHit.style.top;
+  assert.notEqual(topBeforeFullscreen, '42%');
+
+  harness.mockDocument.fullscreenElement = {};
+  harness.mockDocument.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(harness.host.style.display, 'none');
+
+  // 隐藏后的 mousemove 和 mouseup 不得修改位置或调用 saveSettings
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 560 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+  await harness.settle(80);
+  assert.equal(harness.handleHit.style.top, topBeforeFullscreen);
+  assert.equal(settingsWriteCount, 0);
+  assert.equal(harness.storageData.qldock_settings_v1.topPercent, 42);
+
+  // 2. 退出全屏后再次拖拽，并在拖拽途中通过 hiddenHosts 隐藏当前站点
+  harness.mockDocument.fullscreenElement = null;
+  harness.mockDocument.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(harness.host.style.display, '');
+
+  harness.handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 300 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 360 });
+  const topBeforeHide = harness.handleHit.style.top;
+
+  // 外部更新 hiddenHosts 隐藏当前站点
+  await new Promise((resolve) => {
+    origSet(
+      {
+        qldock_settings_v1: {
+          side: 'right',
+          topPercent: 42,
+          hoverOpen: true,
+          theme: 'auto',
+          hiddenHosts: ['example.com']
+        }
+      },
+      resolve
+    );
+  });
+  await harness.settle();
+  assert.equal(harness.host.style.display, 'none');
+  const topAfterHideSettings = harness.handleHit.style.top;
+  assert.equal(topAfterHideSettings, '42%');
+
+  // 隐藏后的 mousemove 和 mouseup 不得再次修改位置或保存设置
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 600 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+  await harness.settle(80);
+  assert.equal(harness.handleHit.style.top, '42%');
+  assert.equal(settingsWriteCount, 0);
+  assert.equal(harness.storageData.qldock_settings_v1.topPercent, 42);
+});
+
+test('store.removeKnownScheme：仅移除单个规范化协议键，保留其余已授权协议并与 background.js 联动', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+  globalThis.chrome = mockChrome;
+
+  await store.markSchemeKnown('Obsidian');
+  await store.markSchemeKnown('vscode');
+  assert.deepEqual(await store.getKnownSchemes(), { obsidian: true, vscode: true });
+
+  // 忽略空值与不存在的协议，不影响已保存记录
+  assert.deepEqual(await store.removeKnownScheme(''), { obsidian: true, vscode: true });
+  assert.deepEqual(await store.removeKnownScheme('steam'), { obsidian: true, vscode: true });
+
+  // 规范化后仅移除 obsidian，保留 vscode
+  const afterRemove = await store.removeKnownScheme('  OBSIDIAN  ');
+  assert.deepEqual(afterRemove, { vscode: true });
+  assert.deepEqual(await store.getKnownSchemes(), { vscode: true });
+
+  // 重新启动被撤销协议时不带 known=1，未撤销协议仍带 known=1
+  await store.openLink({ name: 'Obsidian', url: 'obsidian://open?vault=Work' });
+  await store.openLink({ name: 'VS Code', url: 'vscode://' });
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[0].url.includes('known=1'), false);
+  assert.equal(createdTabs[1].url.includes('known=1'), true);
+
+  // 重新标记后再次带上 known=1
+  await store.markSchemeKnown('obsidian');
+  await store.openLink({ name: 'Obsidian', url: 'obsidian://open?vault=Work' });
+  assert.equal(createdTabs[2].url.includes('known=1'), true);
+});
+
+test('launcher/launch.js 暂停后撤销单协议授权并可立即重新确认', async () => {
+  const env = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('obsidian://open?vault=Work') + '&name=Obsidian&openerTabId=100&known=1',
+    knownSchemes: { obsidian: true, vscode: true }
+  });
+
+  // 初始 known=1 状态：仅显示暂停按钮
+  assert.equal(env.elements.pauseBtn.style.display, '');
+  assert.equal(env.elements.revokeKnownBtn.style.display, 'none');
+  assert.equal(env.elements.markKnownBtn.style.display, 'none');
+
+  // 点击暂停关闭 -> 停止 950ms 定时器，隐藏 pauseBtn，显示 revokeKnownBtn
+  await env.elements.pauseBtn.trigger('click');
+  assert.equal(env.elements.pauseBtn.style.display, 'none');
+  assert.equal(env.elements.revokeKnownBtn.style.display, '');
+  assert.equal(env.elements.markKnownBtn.style.display, 'none');
+  await env.advanceTime(1500);
+  assert.equal(env.sentMessages.length, 0);
+
+  // 点击撤销授权 -> 仅删除 obsidian，保留 vscode，切换为首次授权引导并显示 markKnownBtn
+  await env.elements.revokeKnownBtn.trigger('click');
+  assert.deepEqual(env.storageData.qldock_known_schemes_v1, { vscode: true });
+  assert.equal(env.elements.revokeKnownBtn.style.display, 'none');
+  assert.equal(env.elements.markKnownBtn.style.display, '');
+  assert.equal(env.elements.markKnownBtn.disabled, false);
+  assert.ok(env.elements.status.textContent.includes('始终允许'));
+  assert.ok(env.elements.status.textContent.includes('已勾选，以后自动关'));
+
+  // 在当前页立即重新确认授权 -> 恢复 obsidian=true 并关闭中转页
+  await env.elements.markKnownBtn.trigger('click');
+  assert.deepEqual(env.storageData.qldock_known_schemes_v1, { vscode: true, obsidian: true });
+  assert.deepEqual(env.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+});
+
+test('panel.js 设置页：默认 direct 模式下所有视图均显示重置中转页授权按钮并更新提示文案', async () => {
+  for (const panelMode of ['dock', 'popup', 'tab']) {
+    const { mockChrome, storageData } = createMockChrome();
+    const { doc, win } = createMiniDom();
+
+    const ctx = {
+      chrome: mockChrome,
+      document: doc,
+      window: win,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      Set,
+      Array,
+      Object,
+      Number,
+      Math,
+      Promise,
+      Error,
+      console
+    };
+    ctx.globalThis = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+
+    for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+    }
+
+    await ctx.QLDock.store.markSchemeKnown('obsidian');
+    await ctx.QLDock.store.markSchemeKnown('vscode');
+    assert.deepEqual(storageData.qldock_known_schemes_v1, { obsidian: true, vscode: true });
+
+    const container = doc.createElement('div');
+    const api = ctx.QLDock.mountPanel(container, { mode: panelMode, initialView: 'settings' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 默认 launchMode 为 direct，但重置中转页授权按钮依然渲染
+    const buttons = container.querySelectorAll('button');
+    const resetBtn = buttons.find((b) => b.textContent === '重置中转页授权记录');
+    assert.ok(resetBtn, `${panelMode} 视图在默认 direct 模式下应显示重置中转页授权记录按钮`);
+
+    // 提示框说明工具栏弹窗与独立标签页仍使用同源中转页
+    const tipBox = container.querySelector('.ql-tip-box');
+    assert.ok(tipBox, `${panelMode} 视图应渲染提示框`);
+    assert.ok(tipBox.textContent.includes('工具栏弹窗'), `${panelMode} 提示框应提及工具栏弹窗`);
+    assert.ok(tipBox.textContent.includes('独立标签页'), `${panelMode} 提示框应提及独立标签页`);
+    assert.ok(tipBox.textContent.includes('同源中转页'), `${panelMode} 提示框应提及同源中转页`);
+
+    // 点击重置按钮清空 qldock_known_schemes_v1
+    resetBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(storageData.qldock_known_schemes_v1, {});
+
+    api.destroy();
+  }
+});
+
+
+test('panel.js：零依赖模糊搜索评分、五级相关性排序、词边界/首字母、名称优先、存储顺序兜底与 CJK 支持', () => {
+  const panelMod = { exports: {} };
+  const ctx = {
+    module: panelMod,
+    exports: panelMod.exports,
+    Array,
+    Object,
+    Number,
+    Math,
+    RegExp,
+    String
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8'), ctx, { filename: 'shared/panel.js' });
+
+  const { scoreShortcutItem, filterAndRankItems } = panelMod.exports;
+  assert.equal(typeof scoreShortcutItem, 'function');
+  assert.equal(typeof filterAndRankItems, 'function');
+  assert.equal(ctx.QLDock.scoreShortcutItem, scoreShortcutItem);
+  assert.equal(ctx.QLDock.filterAndRankItems, filterAndRankItems);
+
+  const namesOf = (list) => Array.from(list, (x) => x.name);
+
+  // 1. 五级排序：精确 > 前缀 > 词边界/首字母 > 连续子串 > 模糊子序列
+  const tierItems = [
+    { name: 'Version control', url: 'https://example.com/1' }, // fuzzy subsequence (v..s..c)
+    { name: 'avscb', url: 'https://example.com/2' }, // contiguous substring (vsc)
+    { name: 'Visual Studio Code', url: 'https://example.com/3' }, // acronym (V S C)
+    { name: 'VSCode', url: 'https://example.com/4' }, // prefix (vsc...)
+    { name: 'VSC', url: 'https://example.com/5' } // exact
+  ];
+  const rankedTiers = filterAndRankItems(tierItems, 'vsc');
+  assert.deepEqual(
+    namesOf(rankedTiers),
+    ['VSC', 'VSCode', 'Visual Studio Code', 'avscb', 'Version control']
+  );
+
+  // 2. 词边界检测：空格、标点、camelCase 与数字组起始
+  const boundaryItems = [
+    { name: 'GitHub', url: 'https://example.com/gh' }, // camelCase: G + H
+    { name: 'api-gateway_v2', url: 'https://example.com/api' }, // punctuation + digit group: a g v 2
+    { name: 'Visual Studio 2019', url: 'https://example.com/vs2019' }, // spaces + digit group: V S 2019
+    { name: 'Obsidian', url: 'https://example.com/obs' }
+  ];
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'gh')), ['GitHub']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'agv2')), ['api-gateway_v2']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'vs2019')), ['Visual Studio 2019']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'vs19')), ['Visual Studio 2019']);
+  // 忽略多余空格匹配首字母或多词查询
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, '  v   s   2019  ')), ['Visual Studio 2019']);
+  assert.deepEqual(namesOf(filterAndRankItems(boundaryItems, 'g   h')), ['GitHub']);
+
+  // 3. 同级内优先更紧凑的跨度与更靠前的起始偏移
+  const compactItems = [
+    { name: 'Super Extra Long Cloud', url: 'https://example.com/1' }, // start=0, span=18
+    { name: 'Steam Cloud', url: 'https://example.com/2' } // start=0, span=7
+  ];
+  assert.deepEqual(
+    namesOf(filterAndRankItems(compactItems, 'sc')),
+    ['Steam Cloud', 'Super Extra Long Cloud']
+  );
+
+  const offsetItems = [
+    { name: 'My Favorite Code', url: 'https://example.com/1' }, // start=12, span=4
+    { name: 'VS Code', url: 'https://example.com/2' } // start=3, span=4
+  ];
+  assert.deepEqual(
+    namesOf(filterAndRankItems(offsetItems, 'code')),
+    ['VS Code', 'My Favorite Code']
+  );
+
+  // 4. 名称匹配权重高于仅 URL 匹配
+  const nameVsUrlItems = [
+    { name: 'Editor', url: 'https://code.visualstudio.com' }, // URL word-boundary match
+    { name: 'VS Code', url: 'https://editor.local' } // Name word-boundary match
+  ];
+  const rankedNameOverUrl = filterAndRankItems(nameVsUrlItems, 'code');
+  assert.deepEqual(namesOf(rankedNameOverUrl), ['VS Code', 'Editor']);
+  assert.ok(
+    scoreShortcutItem(nameVsUrlItems[1], 'code') > scoreShortcutItem(nameVsUrlItems[0], 'code')
+  );
+
+  // 5. 同分项保持原始存储顺序作为最终兜底
+  const tieItems = [
+    { name: 'Alpha', url: 'https://one.example.com' },
+    { name: 'Amber', url: 'https://two.example.com' },
+    { name: 'Atlas', url: 'https://three.example.com' }
+  ];
+  assert.deepEqual(namesOf(filterAndRankItems(tieItems, 'a')), ['Alpha', 'Amber', 'Atlas']);
+
+  // 6. 空查询与纯空白查询直接原样返回 state.items，保持存储顺序
+  assert.equal(filterAndRankItems(tieItems, ''), tieItems);
+  assert.equal(filterAndRankItems(tieItems, '   \t\n  '), tieItems);
+
+  // 7. 缺失或空的 name / url 字段不会抛出异常
+  const malformedItems = [
+    null,
+    {},
+    { name: '', url: '' },
+    { name: null, url: 'https://github.com' },
+    { name: 'GitHub', url: undefined }
+  ];
+  const rankedMalformed = filterAndRankItems(malformedItems, 'gh');
+  assert.deepEqual(
+    Array.from(rankedMalformed, (x) => x.name || x.url),
+    ['GitHub', 'https://github.com']
+  );
+  assert.equal(scoreShortcutItem(null, 'gh'), 0);
+  assert.equal(scoreShortcutItem({ name: undefined, url: null }, 'gh'), 0);
+
+  // 8. CJK / Unicode 文本支持精确、前缀、连续子串与模糊子序列匹配
+  const cjkItems = [
+    { name: '我的微信工具', url: 'https://example.com/1' },
+    { name: '企业微信', url: 'https://work.weixin.qq.com' },
+    { name: '微信网页版', url: 'https://wx.qq.com' },
+    { name: '微信', url: 'https://weixin.qq.com' }
+  ];
+  assert.deepEqual(
+    namesOf(filterAndRankItems(cjkItems, '微信')),
+    ['微信', '微信网页版', '企业微信', '我的微信工具']
+  );
+  assert.deepEqual(namesOf(filterAndRankItems(cjkItems, '微版')), ['微信网页版']);
+});
+
+test('panel.js：mountPanel 模糊搜索排序并通过回车直接启动最佳匹配项', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const bgCtx = {
+    chrome: mockChrome,
+    QLDock: ctx.QLDock,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), bgCtx);
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'Version control', url: 'https://vcs.example.com', iconType: 'auto' },
+    { name: 'Obsidian', url: 'https://obsidian.md', iconType: 'auto' },
+    { name: 'Visual Studio Code', url: 'https://code.visualstudio.com', iconType: 'auto' },
+    { name: '微信网页版', url: 'https://wx.qq.com', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const searchInput = container.querySelector('.ql-input');
+  assert.ok(searchInput);
+
+  // 1. 输入首字母缩写 "vsc"：Visual Studio Code 排在 Version control 之前，按 Enter 启动最佳匹配
+  searchInput.value = 'vsc';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  const vscCards = container.querySelectorAll('.ql-card');
+  assert.equal(vscCards.length, 2);
+  assert.equal(vscCards[0].querySelector('.ql-card-name').textContent, 'Visual Studio Code');
+  assert.equal(vscCards[0].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].url, 'https://code.visualstudio.com');
+
+  // 2. 输入子序列 "obn" 命中 Obsidian 并按 Enter 启动
+  searchInput.value = 'obn';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  const obnCards = container.querySelectorAll('.ql-card');
+  assert.equal(obnCards.length, 1);
+  assert.equal(obnCards[0].querySelector('.ql-card-name').textContent, 'Obsidian');
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[1].url, 'https://obsidian.md');
+
+  // 3. 输入 CJK 子序列 "微版" 命中 微信网页版 并按 Enter 启动
+  searchInput.value = '微版';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  const cjkCards = container.querySelectorAll('.ql-card');
+  assert.equal(cjkCards.length, 1);
+  assert.equal(cjkCards[0].querySelector('.ql-card-name').textContent, '微信网页版');
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 3);
+  assert.equal(createdTabs[2].url, 'https://wx.qq.com');
+
+  api.destroy();
+});
+
+
+test('background.js createTab：openerTabId 失效时自动去掉 openerTabId 重试', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const createCalls = [];
+  const origCreate = mockChrome.tabs.create.bind(mockChrome.tabs);
+  mockChrome.tabs.create = (opts, cb) => {
+    createCalls.push({ ...opts });
+    if (opts.openerTabId !== undefined) {
+      mockChrome.runtime.lastError = { message: `No tab with id: ${opts.openerTabId}` };
+      if (cb) cb(undefined);
+      return;
+    }
+    mockChrome.runtime.lastError = null;
+    origCreate(opts, cb);
+  };
+
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        const scriptCode = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+        vm.runInContext(scriptCode, bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+
+  const resp = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_LINK', name: 'GitHub', url: 'https://github.com' },
+      resolve,
+      { tab: { id: 999 } }
+    );
+  });
+
+  assert.deepEqual({ ...resp }, { ok: true, kind: 'web' });
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[0].openerTabId, 999);
+  assert.equal(createCalls[0].url, 'https://github.com');
+  assert.equal(Object.prototype.hasOwnProperty.call(createCalls[1], 'openerTabId'), false);
+  assert.equal(createCalls[1].url, 'https://github.com');
+  assert.equal(createdTabs.length, 1);
+  assert.equal(mockChrome.runtime.lastError, null);
+});
+
+test('launcher/launch.js closeAndReturn：sendMessage 无响应时 300ms 兜底关闭且不重复调用 window.close', async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    const env = runLauncherEnv({
+      search: '?url=' + encodeURIComponent('vscode://') + '&name=VSCode&openerTabId=100',
+      silentSendMessage: true
+    });
+
+    await env.elements.closeBtn.trigger('click');
+    assert.deepEqual(env.sentMessages, [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }]);
+    assert.equal(env.pendingCallbacks.length, 1);
+
+    await env.advanceTime(299);
+    assert.equal(env.isWindowClosed(), false);
+    assert.equal(env.getWindowCloseCount(), 0);
+
+    await env.advanceTime(1);
+    assert.equal(env.isWindowClosed(), true);
+    assert.equal(env.getWindowCloseCount(), 1);
+
+    // 迟到的 sendMessage 回调不应再次触发 window.close()
+    env.pendingCallbacks[0]({ ok: true });
+    assert.equal(env.getWindowCloseCount(), 1);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test('panel.js dock 模式：直连自定义协议阻止冒泡、自动清空搜索、解除锁定并触发 onLaunched', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'VS Code', url: 'vscode://', iconType: 'auto' },
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  let containerClicks = 0;
+  container.addEventListener('click', () => {
+    containerClicks += 1;
+  });
+
+  const lockStates = [];
+  const launchedItems = [];
+  const api = ctx.QLDock.mountPanel(container, {
+    mode: 'dock',
+    onLockChange: (locked) => lockStates.push(locked),
+    onLaunched: (item) => launchedItems.push(item)
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const searchInput = container.querySelector('.ql-input');
+  searchInput.focus();
+  searchInput.value = 'VS';
+  searchInput.dispatchEvent({ type: 'input', bubbles: true });
+
+  assert.equal(lockStates[lockStates.length - 1], true);
+  assert.equal(container.querySelectorAll('.ql-card').length, 1);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(createdTabs.length, 0);
+  assert.equal(containerClicks, 0);
+  assert.equal(searchInput.value, '');
+  assert.equal(lockStates[lockStates.length - 1], false);
+  assert.equal(launchedItems.length, 1);
+  assert.equal(launchedItems[0].url, 'vscode://');
+  assert.equal(container.querySelectorAll('.ql-card').length, 2);
+
+  // 确认临时 <a> 已被 remove() 清理，无残留节点
+  const hasAnchor = (node) => node.tagName === 'A' || node.children.some(hasAnchor);
+  assert.equal(hasAnchor(container), false);
+
+  api.destroy();
+});
+
+test('panel.js 表单与搜索：iconDraft 切换隔离与删除后 clearStaleSearch 自动清空失效筛选', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  await ctx.QLDock.store.addItemsBatch([
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'auto' },
+    { name: 'VS Code', url: 'vscode://', iconType: 'auto' }
+  ]);
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. 打开新增表单，选择 Emoji 芯片后切到图片图标不应污染图片输入框，切回 Emoji 仍保留原值
+  const addBtn = container.querySelector('.ql-icon-btn.is-primary');
+  addBtn.click();
+
+  const segBtns = container.querySelectorAll('.ql-seg-btn');
+  const emojiTabBtn = segBtns.find((b) => b.textContent === 'Emoji');
+  const imageTabBtn = segBtns.find((b) => b.textContent === '图片图标');
+  assert.ok(emojiTabBtn && imageTabBtn);
+
+  emojiTabBtn.click();
+  const chip = container.querySelector('.ql-chip');
+  assert.ok(chip);
+  const chosenEmoji = chip.textContent;
+  chip.click();
+
+  const findEmojiInput = () =>
+    container.querySelectorAll('.ql-input').find((el) => el.placeholder && el.placeholder.includes('Emoji'));
+  assert.equal(findEmojiInput().value, chosenEmoji);
+
+  imageTabBtn.click();
+  const uploadRow = container.querySelector('.ql-upload-row');
+  assert.ok(uploadRow);
+  const imgInput = uploadRow.querySelector('input');
+  assert.equal(imgInput.value, '');
+
+  emojiTabBtn.click();
+  assert.equal(findEmojiInput().value, chosenEmoji);
+
+  // 返回列表页
+  const cancelBtn = container.querySelectorAll('.ql-btn').find((b) => b.textContent === '取消');
+  cancelBtn.click();
+
+  // 2. 筛选 Obsidian 并删除后，clearStaleSearch 自动清空搜索并显示剩余的 VS Code
+  const searchInput = container.querySelector('.ql-input');
+  searchInput.value = 'Obsidian';
+  searchInput.dispatchEvent({ type: 'input', bubbles: true });
+  const filteredCards = container.querySelectorAll('.ql-card');
+  assert.equal(filteredCards.length, 1);
+  assert.ok(filteredCards[0].textContent.includes('Obsidian'));
+
+  const editBtn = filteredCards[0].querySelector('.ql-card-edit');
+  editBtn.click();
+
+  const delBtn = container.querySelector('.ql-btn.is-danger');
+  assert.ok(delBtn);
+  delBtn.click();
+  assert.equal(delBtn.textContent, '确认删除');
+  delBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const nextSearchInput = container.querySelector('.ql-input');
+  assert.equal(nextSearchInput.value, '');
+  const remainingCards = container.querySelectorAll('.ql-card');
+  assert.equal(remainingCards.length, 1);
+  assert.ok(remainingCards[0].textContent.includes('VS Code'));
+
+  api.destroy();
+});
+
+test('store.js formatRuntimeError：QUOTA_BYTES 与 Extension context invalidated 映射为可读中文提示', async () => {
+  const prevChrome = globalThis.chrome;
+  try {
+    // 1. storage.local.set 触发 QUOTA_BYTES 错误
+    const { mockChrome: quotaChrome } = createMockChrome();
+    quotaChrome.storage.local.set = (_payload, cb) => {
+      quotaChrome.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
+      if (cb) cb();
+    };
+    globalThis.chrome = quotaChrome;
+
+    await assert.rejects(
+      () => store.saveSettings({ side: 'left' }),
+      /本地存储空间已满/
+    );
+    quotaChrome.runtime.lastError = null;
+
+    // 2. runtime.sendMessage 抛出 Extension context invalidated.
+    const { mockChrome: invalidatedChrome } = createMockChrome();
+    invalidatedChrome.runtime.sendMessage = () => {
+      throw new Error('Extension context invalidated.');
+    };
+    globalThis.chrome = invalidatedChrome;
+
+    await assert.rejects(
+      () => store.openLink({ name: 'GitHub', url: 'https://github.com' }),
+      /请刷新当前网页后再试/
+    );
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test('panel.js：triggerFilePicker 取消/焦点兜底解锁、清空 input.value 及设置页 importInput 锁释放', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win, getWinListenerCount } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const lockHistory = [];
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, {
+    mode: 'dock',
+    onLockChange: (locked) => lockHistory.push(locked)
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const regFileInput = container
+    .querySelectorAll('input')
+    .find((el) => el.getAttribute('data-role') === 'reg-file-input');
+  assert.ok(regFileInput, '应存在持久化 regFileInput');
+
+  const regBtn = container
+    .querySelectorAll('button')
+    .find((btn) => btn.textContent === '导入 .reg');
+  assert.ok(regBtn, '空列表应渲染「导入 .reg」按钮');
+
+  // 1. 触发文件选择：锁定并清空 regFileInput.value；派发 cancel 后立即解锁且清理 window focus 监听
+  lockHistory.length = 0;
+  regFileInput.value = 'old.reg';
+  regBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], true);
+  assert.equal(regFileInput.value, '');
+  assert.equal(getWinListenerCount('focus'), 1);
+
+  regFileInput.dispatchEvent({ type: 'cancel' });
+  assert.equal(lockHistory[lockHistory.length - 1], false);
+  assert.equal(getWinListenerCount('focus'), 0);
+
+  // 2. 不派发 cancel 时，window focus 兜底在 350ms 后释放锁并清理监听
+  lockHistory.length = 0;
+  regFileInput.value = 'repeat.reg';
+  regBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], true);
+  assert.equal(regFileInput.value, '');
+  assert.equal(getWinListenerCount('focus'), 1);
+
+  win.dispatchEvent({ type: 'focus' });
+  assert.equal(getWinListenerCount('focus'), 0);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(lockHistory[lockHistory.length - 1], false);
+
+  // 3. 设置页 importInput：清空 value、取消后返回 list 视图应解除锁
+  const settingsBtn = container
+    .querySelectorAll('button')
+    .find((btn) => btn.getAttribute('aria-label') === '设置与备份');
+  assert.ok(settingsBtn, '头部应存在设置按钮');
+  settingsBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], true);
+
+  const panel = container.querySelector('.ql-panel');
+  const importInput = panel.querySelectorAll('input').find((el) => el.type === 'file');
+  const importBtn = panel.querySelectorAll('button').find((btn) => btn.textContent === '导入 JSON');
+  assert.ok(importInput, '设置页应存在 JSON 导入文件选择器');
+  assert.ok(importBtn, '设置页应存在「导入 JSON」按钮');
+
+  importInput.value = 'backup.json';
+  importBtn.click();
+  assert.equal(importInput.value, '');
+  assert.equal(getWinListenerCount('focus'), 1);
+
+  importInput.dispatchEvent({ type: 'cancel' });
+  assert.equal(getWinListenerCount('focus'), 0);
+
+  const backBtn = panel.querySelectorAll('button').find((btn) => btn.getAttribute('aria-label') === '返回');
+  assert.ok(backBtn, '设置页头部应存在返回按钮');
+  backBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], false);
+
+  api.destroy();
+});
+
+test('panel.js：拖拽覆盖层在 mouseleave 与 window dragend 时复位，destroy() 清理 window 监听', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win, getWinListenerCount } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'dock' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(getWinListenerCount('dragend'), 1);
+  assert.equal(getWinListenerCount('drop'), 1);
+
+  const panel = container.querySelector('.ql-panel');
+  assert.ok(panel, '应挂载 .ql-panel');
+
+  // 1. 拖入文件显示 .ql-drop-overlay
+  panel.dispatchEvent({ type: 'dragenter', dataTransfer: { types: ['Files'] } });
+  const overlay = panel.querySelector('.ql-drop-overlay');
+  assert.ok(overlay, '拖入文件后应挂载 .ql-drop-overlay');
+  assert.equal(overlay.classList.contains('ql-hidden'), false);
+
+  // 2. 鼠标离开面板复位覆盖层
+  panel.dispatchEvent({ type: 'mouseleave' });
+  assert.equal(overlay.classList.contains('ql-hidden'), true);
+
+  // 3. 再次显示后由 window dragend 复位覆盖层
+  panel.dispatchEvent({ type: 'dragenter', dataTransfer: { types: ['Files'] } });
+  assert.equal(overlay.classList.contains('ql-hidden'), false);
+  win.dispatchEvent({ type: 'dragend' });
+  assert.equal(overlay.classList.contains('ql-hidden'), true);
+
+  // 4. destroy() 必须移除 window 上的 dragend 与 drop 监听
+  api.destroy();
+  assert.equal(getWinListenerCount('dragend'), 0);
+  assert.equal(getWinListenerCount('drop'), 0);
 });
 
 test('Manifest 权限与 web_accessible_resources：Chrome 启用 favicon 与 use_dynamic_url，Firefox 保持不变', () => {

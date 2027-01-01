@@ -14,7 +14,11 @@
   const retryBtn = document.getElementById('retryBtn');
   const markKnownBtn = document.getElementById('markKnownBtn');
   const pauseBtn = document.getElementById('pauseBtn');
+  const revokeKnownBtn = document.getElementById('revokeKnownBtn');
   const closeBtn = document.getElementById('closeBtn');
+
+  const FIRST_USE_STATUS =
+    '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开，完成后点击下方“已勾选，以后自动关”以启用后续自动关闭。';
 
   function closeAndReturn() {
     let closed = false;
@@ -82,10 +86,36 @@
     return Promise.resolve();
   }
 
+  function removeSchemeAuthorized() {
+    if (store && typeof store.removeKnownScheme === 'function') {
+      return store.removeKnownScheme(check.scheme).catch(() => {});
+    }
+    return Promise.resolve();
+  }
+
   retryBtn.addEventListener('click', () => {
     clearAutoClose();
     triggerLaunch();
   });
+
+  markKnownBtn.addEventListener('click', async () => {
+    markKnownBtn.disabled = true;
+    clearAutoClose();
+    await markSchemeAuthorized();
+    closeAndReturn();
+  });
+
+  if (revokeKnownBtn) {
+    revokeKnownBtn.addEventListener('click', async () => {
+      revokeKnownBtn.disabled = true;
+      clearAutoClose();
+      await removeSchemeAuthorized();
+      revokeKnownBtn.style.display = 'none';
+      markKnownBtn.disabled = false;
+      markKnownBtn.style.display = '';
+      statusEl.textContent = FIRST_USE_STATUS;
+    });
+  }
 
   if (isKnown) {
     // 已授权过的协议：拉起后自动关闭并切回原网页，回来不再残留中转页
@@ -95,7 +125,12 @@
       paused = true;
       clearAutoClose();
       pauseBtn.style.display = 'none';
-      statusEl.textContent = '已暂停自动关闭。如果浏览器弹出了确认框，请勾选“始终允许”。';
+      if (revokeKnownBtn) {
+        revokeKnownBtn.disabled = false;
+        revokeKnownBtn.style.display = '';
+      }
+      statusEl.textContent =
+        '已暂停自动关闭。如果浏览器弹出了确认框，请勾选“始终允许”；如需恢复首次授权引导，可点击下方“重置此协议授权”。';
     });
 
     autoCloseTimer = setTimeout(() => {
@@ -105,15 +140,8 @@
     }, 950);
   } else {
     // 首次使用此协议：由用户显式确认已勾选“始终允许”，避免切走标签页时误判已授权
-    statusEl.textContent =
-      '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开，完成后点击下方“已勾选，以后自动关”以启用后续自动关闭。';
+    statusEl.textContent = FIRST_USE_STATUS;
     markKnownBtn.style.display = '';
-    markKnownBtn.addEventListener('click', async () => {
-      markKnownBtn.disabled = true;
-      clearAutoClose();
-      await markSchemeAuthorized();
-      closeAndReturn();
-    });
   }
 
   // 延迟极短时间触发，确保页面已完成首帧渲染且浏览器可正常挂接确认框
