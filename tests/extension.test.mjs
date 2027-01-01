@@ -1322,6 +1322,7 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this.listeners = new Map();
       this._textContent = '';
       this.shadowRoot = null;
+      this.activeElement = null;
       this.offsetHeightReads = 0;
       this.mockOffsetHeight = 0;
     }
@@ -1342,6 +1343,10 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this._textContent = String(v ?? '');
       if (this._textContent === '') {
         this.children = [];
+        const root = this._getRootNode();
+        if (root && root.activeElement && !root.contains(root.activeElement)) {
+          root.activeElement = null;
+        }
       }
     }
     get offsetHeight() {
@@ -1367,11 +1372,41 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this.children.push(child);
       return child;
     }
+    _getRootNode() {
+      let cur = this;
+      while (cur.parentNode) cur = cur.parentNode;
+      return cur;
+    }
+    contains(node) {
+      if (!node) return false;
+      if (node === this) return true;
+      return this.children.some((c) => c.contains(node));
+    }
+    focus() {
+      const root = this._getRootNode();
+      if (root && root.tagName === '#SHADOW-ROOT') {
+        root.activeElement = this;
+      }
+      this.dispatchEvent({ type: 'focus', bubbles: false });
+      this.dispatchEvent({ type: 'focusin', bubbles: true });
+    }
+    blur() {
+      const root = this._getRootNode();
+      if (root && root.activeElement === this) {
+        root.activeElement = null;
+      }
+      this.dispatchEvent({ type: 'blur', bubbles: false });
+      this.dispatchEvent({ type: 'focusout', bubbles: true, relatedTarget: null });
+    }
     remove() {
       if (this.parentNode) {
+        const root = this._getRootNode();
         const idx = this.parentNode.children.indexOf(this);
         if (idx >= 0) this.parentNode.children.splice(idx, 1);
         this.parentNode = null;
+        if (root && root.activeElement && !root.contains(root.activeElement)) {
+          root.activeElement = null;
+        }
       }
     }
     attachShadow() {
@@ -1389,8 +1424,14 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       if (idx >= 0) arr.splice(idx, 1);
     }
     dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+      ev.stopPropagation = ev.stopPropagation || (() => { ev.propagationStopped = true; });
       const arr = this.listeners.get(ev.type) || [];
       for (const fn of arr.slice()) fn(ev);
+      if (ev.bubbles && !ev.propagationStopped && this.parentNode) {
+        this.parentNode.dispatchEvent(ev);
+      }
     }
     querySelector(sel) {
       return this.querySelectorAll(sel)[0] || null;
@@ -1438,6 +1479,10 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       if (!arr) return;
       const idx = arr.indexOf(fn);
       if (idx >= 0) arr.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      const arr = docListeners.get(ev.type) || [];
+      for (const fn of arr.slice()) fn(ev);
     }
   };
 
@@ -1557,6 +1602,7 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
 
   return {
     sandbox,
+    mockDocument,
     mockChrome,
     storageData,
     storageReads,
@@ -2271,4 +2317,222 @@ test('dock.js：原生 button 拉手、关闭态 drawer inert、键盘展开聚�
   assert.equal(drawer.inert, true);
   assert.equal(handle.getAttribute('aria-expanded'), 'false');
   assert.equal(getActiveElement(), handle);
+});
+
+test('content/dock.js 实时焦点检测：面板重渲染分离已聚焦按钮后允许悬停自动关闭，聚焦保留在抽屉内时阻止关闭', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  // 打开抽屉并等待面板渲染完成
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 1. 抽屉内控件保持聚焦时，mouseleave 不应自动关闭（保留键盘 Tab 导航行为）
+  const headerBtns = harness.drawer.querySelectorAll('.ql-icon-btn');
+  assert.ok(headerBtns.length >= 2);
+  const layoutBtn = headerBtns[1];
+  layoutBtn.focus();
+  assert.equal(harness.shadow.activeElement, layoutBtn);
+  harness.drawer.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(360);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 2. 模拟点击触发 shared/panel.js render()：panel.textContent = '' 分离旧按钮且不派发 focusout
+  const panelEl = harness.drawer.querySelector('.ql-panel');
+  assert.ok(panelEl);
+  // 即使极端情况下 shadow.activeElement 仍指向已分离节点，drawer.contains(active) 也会返回 false
+  const staleBtn = layoutBtn;
+  panelEl.textContent = '';
+  harness.shadow.activeElement = staleBtn;
+  assert.equal(harness.drawer.contains(staleBtn), false);
+
+  harness.drawer.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(360);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+});
+
+test('content/dock.js 关闭悬停展开（hoverOpen: false）时重复触发 scheduleClose 不泄漏旧关闭定时器', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: false,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  // 点击展开抽屉
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 连续两次经过/离开拉手，随后进入抽屉：旧的 closeTimer 必须被清除，抽屉应保持打开
+  harness.handleHit.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(120);
+  harness.handleHit.dispatchEvent({ type: 'mouseenter' });
+  harness.handleHit.dispatchEvent({ type: 'mouseleave' });
+  // 再额外连续调用一次 mouseleave 验证 scheduleClose 自身也会先清理已有 closeTimer
+  harness.handleHit.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(100);
+  harness.drawer.dispatchEvent({ type: 'mouseenter' });
+
+  await harness.settle(380);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+});
+
+test('content/dock.js onLaunched 450ms 自动关闭可被锁定、聚焦、悬停或拖拽取消', async () => {
+  let capturedOpts = null;
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [{ id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' }],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    },
+    mountPanelSpy(container, options, origMountPanel) {
+      capturedOpts = options;
+      return origMountPanel(container, options);
+    }
+  });
+  await harness.settle();
+
+  // 1. 无干预时，onLaunched 后 450ms 自动关闭
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  capturedOpts.onLaunched();
+  await harness.settle(500);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+
+  // 2. 450ms 内锁定（钉住）应取消关闭定时器并保持展开
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  capturedOpts.onLaunched();
+  await harness.settle(100);
+  capturedOpts.onLockChange(true);
+  await harness.settle(420);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  capturedOpts.onLockChange(false);
+
+  // 3. 450ms 内抽屉内控件获得焦点应取消关闭定时器并保持展开
+  capturedOpts.onLaunched();
+  await harness.settle(100);
+  const focusBtn = harness.drawer.querySelector('.ql-icon-btn');
+  assert.ok(focusBtn);
+  focusBtn.focus();
+  await harness.settle(420);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  focusBtn.blur();
+
+  // 4. 450ms 内开始拖拽拉手应取消关闭定时器并保持展开
+  capturedOpts.onLaunched();
+  await harness.settle(100);
+  harness.handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 300 });
+  await harness.settle(420);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+});
+
+test('content/dock.js 拖拽期间全屏或 hiddenHosts 隐藏时立即中止拖拽且不保存位置', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  let settingsWriteCount = 0;
+  const origSet = harness.mockChrome.storage.local.set;
+  harness.mockChrome.storage.local.set = (payload, cb) => {
+    if (Object.prototype.hasOwnProperty.call(payload, 'qldock_settings_v1')) {
+      settingsWriteCount += 1;
+    }
+    return origSet(payload, cb);
+  };
+
+  // 1. 开始拖拽并移动，随后进入全屏隐藏
+  harness.handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 300 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 380 });
+  const topBeforeFullscreen = harness.handleHit.style.top;
+  assert.notEqual(topBeforeFullscreen, '42%');
+
+  harness.mockDocument.fullscreenElement = {};
+  harness.mockDocument.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(harness.host.style.display, 'none');
+
+  // 隐藏后的 mousemove 和 mouseup 不得修改位置或调用 saveSettings
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 560 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+  await harness.settle(80);
+  assert.equal(harness.handleHit.style.top, topBeforeFullscreen);
+  assert.equal(settingsWriteCount, 0);
+  assert.equal(harness.storageData.qldock_settings_v1.topPercent, 42);
+
+  // 2. 退出全屏后再次拖拽，并在拖拽途中通过 hiddenHosts 隐藏当前站点
+  harness.mockDocument.fullscreenElement = null;
+  harness.mockDocument.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(harness.host.style.display, '');
+
+  harness.handleHit.dispatchEvent({ type: 'mousedown', button: 0, clientY: 300 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 360 });
+  const topBeforeHide = harness.handleHit.style.top;
+
+  // 外部更新 hiddenHosts 隐藏当前站点
+  await new Promise((resolve) => {
+    origSet(
+      {
+        qldock_settings_v1: {
+          side: 'right',
+          topPercent: 42,
+          hoverOpen: true,
+          theme: 'auto',
+          hiddenHosts: ['example.com']
+        }
+      },
+      resolve
+    );
+  });
+  await harness.settle();
+  assert.equal(harness.host.style.display, 'none');
+  const topAfterHideSettings = harness.handleHit.style.top;
+  assert.equal(topAfterHideSettings, '42%');
+
+  // 隐藏后的 mousemove 和 mouseup 不得再次修改位置或保存设置
+  harness.sandbox.dispatchWindowEvent({ type: 'mousemove', clientY: 600 });
+  harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+  await harness.settle(80);
+  assert.equal(harness.handleHit.style.top, '42%');
+  assert.equal(settingsWriteCount, 0);
+  assert.equal(harness.storageData.qldock_settings_v1.topPercent, 42);
 });
