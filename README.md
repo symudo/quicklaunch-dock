@@ -36,4 +36,6 @@
 ```bash
 node --test tests/*.test.mjs
 node scripts/build.mjs
+# 浏览器 E2E 测试（需先打包，并指定支持 --load-extension 的 Chromium / Chrome for Testing 可执行文件）
+E2E_BROWSER_EXE=/path/to/chrome node tests/e2e-browser.mjs
 ```
