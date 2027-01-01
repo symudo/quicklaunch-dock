@@ -149,64 +149,12 @@
     return match ? match[1].toLowerCase() + '://' : '';
   }
 
-  function hasChromiumFaviconPermission(rt) {
-    if (!rt || typeof rt.getURL !== 'function') return false;
-    if (typeof rt.getManifest === 'function') {
-      try {
-        const manifest = rt.getManifest();
-        return Boolean(manifest && Array.isArray(manifest.permissions) && manifest.permissions.includes('favicon'));
-      } catch (_) {
-        return false;
-      }
-    }
-    try {
-      const base = rt.getURL('_favicon/');
-      return typeof base === 'string' && base.startsWith('chrome-extension://');
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function getAutoFaviconUrl(rawUrl, runtime) {
-    const check = validateUrl(rawUrl);
-    if (!check.valid || check.kind !== 'web') {
-      return null;
-    }
-    let parsed;
-    try {
-      parsed = new URL(check.url);
-    } catch (_) {
-      return null;
-    }
-    const rt =
-      runtime !== undefined
-        ? runtime
-        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
-
-    if (hasChromiumFaviconPermission(rt)) {
-      try {
-        const favUrl = new URL(rt.getURL('_favicon/'));
-        favUrl.searchParams.set('pageUrl', check.url);
-        favUrl.searchParams.set('size', '64');
-        return favUrl.toString();
-      } catch (_) {
-        // Fall through to origin favicon.ico if extension context is unavailable
-      }
-    }
-
-    if (parsed.origin && parsed.origin !== 'null') {
-      return `${parsed.origin}/favicon.ico`;
-    }
-    return null;
-  }
-
   const api = {
     validateUrl,
     validateImageUrl,
     takeGraphemes,
     getBadgeInfo,
-    getSchemeLabel,
-    getAutoFaviconUrl
+    getSchemeLabel
   };
 
   global.QLDock = global.QLDock || {};

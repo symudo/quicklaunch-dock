@@ -39,6 +39,47 @@
     });
   }
 
+  function hasChromiumFaviconPermission(rt) {
+    if (!rt || typeof rt.getURL !== 'function' || typeof rt.getManifest !== 'function') {
+      return false;
+    }
+    try {
+      const manifest = rt.getManifest();
+      return Boolean(
+        manifest &&
+          Array.isArray(manifest.permissions) &&
+          manifest.permissions.includes('favicon')
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function resolveAutoFaviconUrl(rawUrl, protocol, runtime) {
+    if (!protocol || typeof protocol.validateUrl !== 'function') {
+      return null;
+    }
+    const check = protocol.validateUrl(rawUrl);
+    if (!check.valid || check.kind !== 'web') {
+      return null;
+    }
+    const rt =
+      runtime !== undefined
+        ? runtime
+        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+    if (!hasChromiumFaviconPermission(rt)) {
+      return null;
+    }
+    try {
+      const favUrl = new URL(rt.getURL('_favicon/'));
+      favUrl.searchParams.set('pageUrl', check.url);
+      favUrl.searchParams.set('size', '64');
+      return favUrl.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
   function applyLetterBadge(avatar, item, protocol) {
     avatar.classList.remove('is-image', 'is-favicon');
     avatar.textContent = '';
@@ -66,8 +107,8 @@
       avatar.appendChild(img);
       return avatar;
     }
-    if (item.iconType === 'auto' && typeof protocol.getAutoFaviconUrl === 'function') {
-      const faviconUrl = protocol.getAutoFaviconUrl(item.url);
+    if (item.iconType === 'auto') {
+      const faviconUrl = resolveAutoFaviconUrl(item.url, protocol);
       if (faviconUrl) {
         avatar.classList.add('is-image', 'is-favicon');
         const img = document.createElement('img');
@@ -916,7 +957,7 @@
       const iconDetailBox = el('div');
 
       const types = [
-        { key: 'auto', label: '自动图标' },
+        { key: 'auto', label: '首字徽章' },
         { key: 'emoji', label: 'Emoji' },
         { key: 'image', label: '图片图标' }
       ];
@@ -1708,8 +1749,9 @@
 
   global.QLDock = global.QLDock || {};
   global.QLDock.mountPanel = mountPanel;
+  global.QLDock.resolveAutoFaviconUrl = resolveAutoFaviconUrl;
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { mountPanel };
+    module.exports = { mountPanel, resolveAutoFaviconUrl };
   }
 })(globalThis);

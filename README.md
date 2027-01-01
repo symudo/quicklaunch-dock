@@ -13,6 +13,12 @@
 - **支持 `.reg` 注册表文件拖放/选择一键批量导入**：完美兼容 [url-protocol-manager](https://github.com/symudo/url-protocol-manager) 与 Windows `regedit` 导出的 `.reg` 文件（UTF-16LE / UTF-8），自动提取自定义 URL 协议、匹配常见软件 Emoji 图标，支持在预览页直接修改名称与追加协议参数。
 - **跨浏览器互通备份**：支持网格/列表切换、浅色/深色自动适配，一键导入/导出 JSON 配置。
 
+## 权限说明
+
+- **`storage`**（Chrome / Edge / Firefox）：仅用于在浏览器本地保存快捷方式列表与插件设置。
+- **`favicon`**（仅 Chrome / Edge）：用于通过 Chromium MV3 本地缓存接口（`_favicon/`）为 `http` / `https` 网页快捷方式自动展示站点图标，不在 Content Script 中向第三方站点直连请求 `/favicon.ico`；同时在 `web_accessible_resources` 中启用了 `use_dynamic_url: true` 以防止外部网站通过固定扩展 ID 进行指纹探测。Firefox 版本不申请 `favicon` 权限，网页快捷方式默认回退显示首字徽章。
+- **老版本升级影响**：此前版本仅申请了 `storage` 极简权限。Chrome / Edge 老用户升级到新增 `favicon` 权限的版本时，浏览器可能会暂时禁用扩展并提示重新确认权限，在扩展管理页点击确认重新启用即可恢复使用。
+
 ## 安装方式
 
 ### Chrome / Edge

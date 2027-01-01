@@ -246,7 +246,7 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
       (() => {
         const sr = document.getElementById('qldock-extension-host').shadowRoot;
         const segBtns = Array.from(sr.querySelectorAll('.ql-seg-btn'));
-        segBtns.find((b) => b.textContent === '自动图标').click();
+        segBtns.find((b) => b.textContent === '首字徽章').click();
         const inputs = sr.querySelectorAll('form.ql-form input.ql-input');
         inputs[0].value = 'Obsidian';
         inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
