@@ -1810,6 +1810,81 @@ test('content/dock.js 抽屉关闭时 window resize 不读取 drawer.offsetHeigh
   assert.ok(harness.drawer.style.top.endsWith('px'));
 });
 
+test('content/dock.js positionDrawer() 在短视口与极端 topPercent（8% / 88%）下将抽屉钳位在视口安全区内', async () => {
+  const vh = 500;
+  const mockHeight = 460;
+  const expectedEstHeight = Math.min(520, Math.round(vh * 0.82), Math.max(mockHeight, 260)); // 410
+  const maxOffset = vh - expectedEstHeight - 12; // 78
+
+  // 极端顶部：topPercent = 8
+  const topHarness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 8,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await topHarness.settle();
+  topHarness.sandbox.innerHeight = vh;
+  topHarness.drawer.mockOffsetHeight = mockHeight;
+  topHarness.handleHit.dispatchEvent({ type: 'click' });
+  await topHarness.settle();
+
+  const topPx = parseInt(topHarness.drawer.style.top, 10);
+  assert.ok(Number.isFinite(topPx) && topPx >= 12, `期望 top >= 12，实际 ${topHarness.drawer.style.top}`);
+  assert.ok(topPx <= maxOffset, `期望 top <= ${maxOffset}，实际 ${topHarness.drawer.style.top}`);
+  assert.equal(topHarness.drawer.style.bottom, 'auto');
+
+  // 极端底部：topPercent = 88
+  const bottomHarness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 88,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await bottomHarness.settle();
+  bottomHarness.sandbox.innerHeight = vh;
+  bottomHarness.drawer.mockOffsetHeight = mockHeight;
+  bottomHarness.handleHit.dispatchEvent({ type: 'click' });
+  await bottomHarness.settle();
+
+  const bottomPx = parseInt(bottomHarness.drawer.style.bottom, 10);
+  assert.ok(Number.isFinite(bottomPx) && bottomPx >= 12, `期望 bottom >= 12，实际 ${bottomHarness.drawer.style.bottom}`);
+  assert.ok(bottomPx <= maxOffset, `期望 bottom <= ${maxOffset}，实际 ${bottomHarness.drawer.style.bottom}`);
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+
+  // 中下部短视口上限钳位：topPercent = 56 时不应超过 vh - estHeight - 12
+  await new Promise((resolve) => {
+    bottomHarness.mockChrome.storage.local.set(
+      {
+        qldock_settings_v1: {
+          side: 'right',
+          topPercent: 56,
+          hoverOpen: true,
+          theme: 'auto',
+          hiddenHosts: []
+        }
+      },
+      resolve
+    );
+  });
+  await bottomHarness.settle();
+  const clampedBottomPx = parseInt(bottomHarness.drawer.style.bottom, 10);
+  assert.equal(clampedBottomPx, maxOffset);
+  assert.equal(bottomHarness.drawer.style.top, 'auto');
+});
+
 test('content/dock.js 未挂载标签页响应外部 qldock_settings_v1 更新且不读取 qldock_items_v1', async () => {
   const harness = createDockTestHarness({
     hostname: 'example.com',
@@ -1906,6 +1981,13 @@ test('content/dock.js 悬停意图在 100ms 延迟期间立即预挂载面板并
 
 test('shared/styles.js：包含无障碍 focus-visible、抽屉 visibility、scroll-padding-bottom 与激活高亮样式', () => {
   const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  const dockWrapMatch = PANEL_CSS.match(/\.ql-dock-wrap\s*\{([^}]*)\}/);
+  assert.ok(dockWrapMatch, '.ql-dock-wrap 规则块应存在');
+  assert.doesNotMatch(
+    dockWrapMatch[1],
+    /transform\s*:/i,
+    '.ql-dock-wrap 严禁设置 transform，否则会破坏后代 position: fixed 定位'
+  );
   assert.match(PANEL_CSS, /\.ql-dock-drawer\s*\{[^}]*visibility:\s*hidden/s);
   assert.match(PANEL_CSS, /\.ql-dock-wrap\.is-open\s+\.ql-dock-drawer\s*\{[^}]*visibility:\s*visible/s);
   assert.match(PANEL_CSS, /\.ql-body\s*\{[^}]*scroll-padding-bottom:\s*\d+px/s);
@@ -2015,22 +2097,29 @@ function createMiniDom() {
     removeAttribute(k) {
       this.attributes.delete(k);
     }
-    addEventListener(type, fn) {
+    addEventListener(type, fn, options) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      this.listeners.get(type).push({ fn, once: Boolean(options && options.once) });
     }
     removeEventListener(type, fn) {
       const list = this.listeners.get(type);
       if (!list) return;
-      const idx = list.indexOf(fn);
+      const idx = list.findIndex((entry) => entry.fn === fn);
       if (idx >= 0) list.splice(idx, 1);
     }
     dispatchEvent(event) {
       event.target = event.target || this;
       event.preventDefault = event.preventDefault || (() => { event.defaultPrevented = true; });
       event.stopPropagation = event.stopPropagation || (() => { event.propagationStopped = true; });
-      const list = this.listeners.get(event.type) || [];
-      for (const fn of [...list]) fn(event);
+      const list = this.listeners.get(event.type);
+      if (list) {
+        for (const entry of [...list]) {
+          const idx = list.indexOf(entry);
+          if (idx < 0) continue;
+          if (entry.once) list.splice(idx, 1);
+          entry.fn(event);
+        }
+      }
       if (event.bubbles && !event.propagationStopped && this.parentNode) {
         this.parentNode.dispatchEvent(event);
       }
@@ -2116,15 +2205,30 @@ function createMiniDom() {
   const win = {
     innerHeight: 800,
     location: { hostname: 'example.com' },
-    addEventListener(type, fn) {
+    addEventListener(type, fn, options) {
       if (!winListeners.has(type)) winListeners.set(type, []);
-      winListeners.get(type).push(fn);
+      winListeners.get(type).push({ fn, once: Boolean(options && options.once) });
     },
     removeEventListener(type, fn) {
       const list = winListeners.get(type);
       if (!list) return;
-      const idx = list.indexOf(fn);
+      const idx = list.findIndex((entry) => entry.fn === fn);
       if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      event.target = event.target || win;
+      event.preventDefault = event.preventDefault || (() => { event.defaultPrevented = true; });
+      event.stopPropagation = event.stopPropagation || (() => { event.propagationStopped = true; });
+      const list = winListeners.get(event.type);
+      if (list) {
+        for (const entry of [...list]) {
+          const idx = list.indexOf(entry);
+          if (idx < 0) continue;
+          if (entry.once) list.splice(idx, 1);
+          entry.fn(event);
+        }
+      }
+      return !event.defaultPrevented;
     }
   };
 
@@ -2132,7 +2236,8 @@ function createMiniDom() {
     doc,
     win,
     MiniElement,
-    getActiveElement: () => activeElement
+    getActiveElement: () => activeElement,
+    getWinListenerCount: (type) => (winListeners.get(type) || []).length
   };
 }
 
@@ -3194,4 +3299,169 @@ test('store.js formatRuntimeError：QUOTA_BYTES 与 Extension context invalidate
   } finally {
     globalThis.chrome = prevChrome;
   }
+});
+
+test('panel.js：triggerFilePicker 取消/焦点兜底解锁、清空 input.value 及设置页 importInput 锁释放', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win, getWinListenerCount } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const lockHistory = [];
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, {
+    mode: 'dock',
+    onLockChange: (locked) => lockHistory.push(locked)
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const regFileInput = container
+    .querySelectorAll('input')
+    .find((el) => el.getAttribute('data-role') === 'reg-file-input');
+  assert.ok(regFileInput, '应存在持久化 regFileInput');
+
+  const regBtn = container
+    .querySelectorAll('button')
+    .find((btn) => btn.textContent === '导入 .reg');
+  assert.ok(regBtn, '空列表应渲染「导入 .reg」按钮');
+
+  // 1. 触发文件选择：锁定并清空 regFileInput.value；派发 cancel 后立即解锁且清理 window focus 监听
+  lockHistory.length = 0;
+  regFileInput.value = 'old.reg';
+  regBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], true);
+  assert.equal(regFileInput.value, '');
+  assert.equal(getWinListenerCount('focus'), 1);
+
+  regFileInput.dispatchEvent({ type: 'cancel' });
+  assert.equal(lockHistory[lockHistory.length - 1], false);
+  assert.equal(getWinListenerCount('focus'), 0);
+
+  // 2. 不派发 cancel 时，window focus 兜底在 350ms 后释放锁并清理监听
+  lockHistory.length = 0;
+  regFileInput.value = 'repeat.reg';
+  regBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], true);
+  assert.equal(regFileInput.value, '');
+  assert.equal(getWinListenerCount('focus'), 1);
+
+  win.dispatchEvent({ type: 'focus' });
+  assert.equal(getWinListenerCount('focus'), 0);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(lockHistory[lockHistory.length - 1], false);
+
+  // 3. 设置页 importInput：清空 value、取消后返回 list 视图应解除锁
+  const settingsBtn = container
+    .querySelectorAll('button')
+    .find((btn) => btn.getAttribute('aria-label') === '设置与备份');
+  assert.ok(settingsBtn, '头部应存在设置按钮');
+  settingsBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], true);
+
+  const panel = container.querySelector('.ql-panel');
+  const importInput = panel.querySelectorAll('input').find((el) => el.type === 'file');
+  const importBtn = panel.querySelectorAll('button').find((btn) => btn.textContent === '导入 JSON');
+  assert.ok(importInput, '设置页应存在 JSON 导入文件选择器');
+  assert.ok(importBtn, '设置页应存在「导入 JSON」按钮');
+
+  importInput.value = 'backup.json';
+  importBtn.click();
+  assert.equal(importInput.value, '');
+  assert.equal(getWinListenerCount('focus'), 1);
+
+  importInput.dispatchEvent({ type: 'cancel' });
+  assert.equal(getWinListenerCount('focus'), 0);
+
+  const backBtn = panel.querySelectorAll('button').find((btn) => btn.getAttribute('aria-label') === '返回');
+  assert.ok(backBtn, '设置页头部应存在返回按钮');
+  backBtn.click();
+  assert.equal(lockHistory[lockHistory.length - 1], false);
+
+  api.destroy();
+});
+
+test('panel.js：拖拽覆盖层在 mouseleave 与 window dragend 时复位，destroy() 清理 window 监听', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win, getWinListenerCount } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'dock' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(getWinListenerCount('dragend'), 1);
+  assert.equal(getWinListenerCount('drop'), 1);
+
+  const panel = container.querySelector('.ql-panel');
+  assert.ok(panel, '应挂载 .ql-panel');
+
+  // 1. 拖入文件显示 .ql-drop-overlay
+  panel.dispatchEvent({ type: 'dragenter', dataTransfer: { types: ['Files'] } });
+  const overlay = panel.querySelector('.ql-drop-overlay');
+  assert.ok(overlay, '拖入文件后应挂载 .ql-drop-overlay');
+  assert.equal(overlay.classList.contains('ql-hidden'), false);
+
+  // 2. 鼠标离开面板复位覆盖层
+  panel.dispatchEvent({ type: 'mouseleave' });
+  assert.equal(overlay.classList.contains('ql-hidden'), true);
+
+  // 3. 再次显示后由 window dragend 复位覆盖层
+  panel.dispatchEvent({ type: 'dragenter', dataTransfer: { types: ['Files'] } });
+  assert.equal(overlay.classList.contains('ql-hidden'), false);
+  win.dispatchEvent({ type: 'dragend' });
+  assert.equal(overlay.classList.contains('ql-hidden'), true);
+
+  // 4. destroy() 必须移除 window 上的 dragend 与 drop 监听
+  api.destroy();
+  assert.equal(getWinListenerCount('dragend'), 0);
+  assert.equal(getWinListenerCount('drop'), 0);
 });
