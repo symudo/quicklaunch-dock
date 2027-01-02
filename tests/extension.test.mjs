@@ -3885,3 +3885,165 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   dockSettingsApi.destroy();
   dockApi.destroy();
 });
+
+test('Adwaita 设计系统：CSS 语义令牌、47px 标题栏、34px 圆形按钮、阶梯圆角、暗色胶囊提示与减弱动效', () => {
+  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  assert.match(PANEL_CSS, /--window-bg:\s*#fafafb/);
+  assert.match(PANEL_CSS, /--view-bg:\s*#ffffff/);
+  assert.match(PANEL_CSS, /--headerbar-bg:\s*#ffffff/);
+  assert.match(PANEL_CSS, /--sidebar-bg:\s*#ebebed/);
+  assert.match(PANEL_CSS, /--card-bg:\s*#ffffff/);
+  assert.match(PANEL_CSS, /--window-bg:\s*#222226/);
+  assert.match(PANEL_CSS, /--view-bg:\s*#1d1d20/);
+  assert.match(PANEL_CSS, /--headerbar-bg:\s*#2e2e32/);
+  assert.match(PANEL_CSS, /--card-bg:\s*rgb\(255 255 255 \/ 8%\)/);
+  assert.match(PANEL_CSS, /--popover-bg:\s*#36363a/);
+  assert.match(PANEL_CSS, /--ql-accent:\s*#3584e4/);
+  assert.match(PANEL_CSS, /--ql-toast-bg:\s*#505053/);
+  assert.match(PANEL_CSS, /--ql-radius-control:\s*9px/);
+  assert.match(PANEL_CSS, /--ql-radius-card:\s*12px/);
+  assert.match(PANEL_CSS, /--ql-radius-window:\s*15px/);
+  assert.match(PANEL_CSS, /--ql-radius-pill:\s*999px/);
+  assert.match(PANEL_CSS, /--ql-ease:\s*200ms cubic-bezier\(\.25,\s*\.46,\s*\.45,\s*\.94\)/);
+  assert.match(PANEL_CSS, /\.ql-header\s*\{[^}]*height:\s*47px/s);
+  assert.match(PANEL_CSS, /\.ql-icon-btn\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px/s);
+  assert.match(PANEL_CSS, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+});
+
+test('Adwaita 交互：标题栏浅色/深色快捷切换同步 store 且设置页胶囊开关控制 hoverOpen', async () => {
+  const { mockChrome, storageData } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  await ctx.QLDock.store.addItem({ name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' });
+
+  const container = doc.createElement('div');
+  const seenThemes = [];
+  const api = ctx.QLDock.mountPanel(container, {
+    mode: 'tab',
+    onSettingsChange(settings) {
+      seenThemes.push(settings.theme);
+    }
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const themeBtn = container.querySelectorAll('button').find((b) => b.getAttribute('data-role') === 'theme-toggle');
+  assert.ok(themeBtn, '标题栏应包含浅色/深色快捷切换按钮');
+  assert.ok(themeBtn.getAttribute('aria-label'), '主题切换按钮应具有 aria-label');
+
+  // 默认 auto（无 matchMedia 时视为浅色）-> 点击切至 dark
+  themeBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(storageData.qldock_settings_v1.theme, 'dark');
+  assert.equal(seenThemes[seenThemes.length - 1], 'dark');
+  assert.equal(themeBtn.getAttribute('aria-pressed'), 'true');
+
+  // 再次点击 -> 切回 light
+  themeBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(storageData.qldock_settings_v1.theme, 'light');
+  assert.equal(seenThemes[seenThemes.length - 1], 'light');
+  assert.equal(themeBtn.getAttribute('aria-pressed'), 'false');
+
+  // 切换到设置页并测试 hoverOpen Adwaita 胶囊开关
+  const settingsBtn = container.querySelectorAll('.ql-icon-btn').find((b) => b.title.includes('设置'));
+  assert.ok(settingsBtn, '应存在设置按钮');
+  settingsBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const hoverSwitch = container.querySelectorAll('button').find((b) => b.getAttribute('role') === 'switch');
+  assert.ok(hoverSwitch, '设置页应包含 role="switch" 的胶囊开关');
+  assert.equal(hoverSwitch.getAttribute('aria-checked'), 'true');
+
+  hoverSwitch.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(storageData.qldock_settings_v1.hoverOpen, false);
+
+  const hoverSwitchAfter = container.querySelectorAll('button').find((b) => b.getAttribute('role') === 'switch');
+  assert.equal(hoverSwitchAfter.getAttribute('aria-checked'), 'false');
+
+  api.destroy();
+});
+
+test('launcher/launch.js：同步已保存的 theme 设置到 documentElement[data-theme]', async () => {
+  const env = runLauncherEnv({
+    search: '?url=' + encodeURIComponent('vscode://') + '&name=VSCode&openerTabId=10'
+  });
+  const attrs = {};
+  env.document.documentElement = {
+    setAttribute(k, v) {
+      attrs[k] = v;
+    },
+    getAttribute(k) {
+      return attrs[k];
+    }
+  };
+
+  // 重新运行以验证在 documentElement 存在时从 store 同步 dark 主题
+  const { mockChrome, storageData } = createMockChrome();
+  storageData.qldock_settings_v1 = { theme: 'dark' };
+  const protocol = require(path.join(ROOT, 'shared/protocol.js'));
+  const storeCtx = { chrome: mockChrome, QLDock: { protocol } };
+  storeCtx.globalThis = storeCtx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'shared/store.js'), 'utf8'), storeCtx, { filename: 'shared/store.js' });
+
+  const makeEl = () => ({
+    textContent: '',
+    disabled: false,
+    style: { display: '' },
+    classList: { add() {}, remove() {} },
+    addEventListener() {}
+  });
+  const mockDoc = {
+    documentElement: {
+      setAttribute(k, v) {
+        attrs[k] = v;
+      }
+    },
+    getElementById() {
+      return makeEl();
+    }
+  };
+  const winObj = {
+    location: { search: '?url=' + encodeURIComponent('vscode://') + '&name=VSCode', href: '' },
+    chrome: mockChrome,
+    QLDock: { protocol, store: storeCtx.QLDock.store },
+    close() {}
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'launcher/launch.js'), 'utf8'), {
+    window: winObj,
+    document: mockDoc,
+    URLSearchParams,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    Promise
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(attrs['data-theme'], 'dark');
+});
+
