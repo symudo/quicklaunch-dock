@@ -13,8 +13,7 @@
     "activeTab"
   ],
   "optional_permissions": [
-    "favicon",
-    "bookmarks"
+    "favicon"
   ],
   "background": {
     "service_worker": "background.js"

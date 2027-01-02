@@ -12,9 +12,6 @@
     "storage",
     "activeTab"
   ],
-  "optional_permissions": [
-    "bookmarks"
-  ],
   "background": {
     "scripts": [
       "shared/protocol.js",

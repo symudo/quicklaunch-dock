@@ -11,6 +11,7 @@
   if (isTabMode) {
     document.body.classList.add('is-tab-page');
     document.body.setAttribute('data-theme', 'auto');
+    document.documentElement.setAttribute('data-theme', 'auto');
   }
 
   const styleEl = document.createElement('style');
@@ -52,6 +53,7 @@
     onSettingsChange(settings) {
       const theme = (settings && settings.theme) || 'auto';
       app.setAttribute('data-theme', theme);
+      document.documentElement.setAttribute('data-theme', theme);
       if (isTabMode) {
         document.body.setAttribute('data-theme', theme);
       }

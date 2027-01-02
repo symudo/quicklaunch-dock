@@ -271,23 +271,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'QLDOCK_OPEN_TAB_VIEW') {
-    const allowedViews = new Set(['list', 'form', 'settings', 'bookmark-import']);
-    const targetView =
-      typeof message.view === 'string' && allowedViews.has(message.view)
-        ? message.view
-        : 'bookmark-import';
-    const tabUrl =
-      chrome.runtime.getURL('popup/popup.html') +
-      '?tab=1&view=' +
-      encodeURIComponent(targetView);
-    resolveOpenerTabId(sender)
-      .then((openerTabId) => createTab(tabUrl, openerTabId))
-      .then(() => sendResponse({ ok: true, view: targetView }))
-      .catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : '打开页面失败' }));
-    return true;
-  }
-
   if (message.type !== 'QLDOCK_OPEN_LINK') {
     return false;
   }
