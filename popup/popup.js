@@ -7,6 +7,41 @@
   const params = new URLSearchParams(window.location.search);
   const isTabMode = params.get('tab') === '1';
   const initialView = params.get('view') || 'list';
+  const rawEditId = initialView === 'form' ? params.get('edit') : null;
+  const initialEditingId = rawEditId && rawEditId.trim() ? rawEditId.trim() : null;
+  const draftId = initialView === 'form' ? params.get('draft') : null;
+  let initialFormDraft = null;
+
+  if (draftId) {
+    const draftPrefix = window.QLDock.FORM_DRAFT_STORAGE_PREFIX || 'qldock_form_draft_v1_';
+    const draftTtlMs =
+      typeof window.QLDock.FORM_DRAFT_TTL_MS === 'number'
+        ? window.QLDock.FORM_DRAFT_TTL_MS
+        : 10 * 60 * 1000;
+    const storageKey = draftPrefix + draftId;
+    try {
+      const storage = window.localStorage;
+      if (storage && typeof storage.getItem === 'function') {
+        const rawDraft = storage.getItem(storageKey);
+        if (typeof storage.removeItem === 'function') {
+          storage.removeItem(storageKey);
+        }
+        if (rawDraft) {
+          const parsed = JSON.parse(rawDraft);
+          const isExpired =
+            parsed &&
+            typeof parsed.createdAt === 'number' &&
+            Number.isFinite(parsed.createdAt) &&
+            Date.now() - parsed.createdAt > draftTtlMs;
+          if (parsed && typeof parsed === 'object' && !isExpired) {
+            initialFormDraft = parsed;
+          }
+        }
+      }
+    } catch (_) {
+      initialFormDraft = null;
+    }
+  }
 
   if (isTabMode) {
     document.body.classList.add('is-tab-page');
@@ -49,6 +84,8 @@
   const panelApi = window.QLDock.mountPanel(app, {
     mode: isTabMode ? 'tab' : 'popup',
     initialView,
+    initialEditingId,
+    initialFormDraft,
     getCurrentPage: isTabMode ? undefined : getActiveTabPage,
     onSettingsChange(settings) {
       const theme = (settings && settings.theme) || 'auto';

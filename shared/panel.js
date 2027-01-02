@@ -2,6 +2,80 @@
   'use strict';
 
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
+  const FORM_DRAFT_STORAGE_PREFIX = 'qldock_form_draft_v1_';
+  const FORM_DRAFT_TTL_MS = 10 * 60 * 1000;
+
+  function normalizeFormDraft(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const iconType =
+      raw.iconType === 'emoji' || raw.iconType === 'image' || raw.iconType === 'auto'
+        ? raw.iconType
+        : 'auto';
+    const rawIconDraft = raw.iconDraft && typeof raw.iconDraft === 'object' ? raw.iconDraft : {};
+    return {
+      name: typeof raw.name === 'string' ? raw.name : '',
+      url: typeof raw.url === 'string' ? raw.url : '',
+      iconType,
+      iconDraft: {
+        emoji: typeof rawIconDraft.emoji === 'string' ? rawIconDraft.emoji : '',
+        image: typeof rawIconDraft.image === 'string' ? rawIconDraft.image : ''
+      }
+    };
+  }
+
+  function pruneExpiredFormDrafts(storage, now) {
+    if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') return;
+    const current = typeof now === 'number' ? now : Date.now();
+    const expiredKeys = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (typeof key !== 'string' || !key.startsWith(FORM_DRAFT_STORAGE_PREFIX)) continue;
+      let isExpired = false;
+      try {
+        const parsed = JSON.parse(storage.getItem(key));
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          typeof parsed.createdAt !== 'number' ||
+          !Number.isFinite(parsed.createdAt) ||
+          current - parsed.createdAt > FORM_DRAFT_TTL_MS
+        ) {
+          isExpired = true;
+        }
+      } catch (_) {
+        isExpired = true;
+      }
+      if (isExpired) {
+        expiredKeys.push(key);
+      }
+    }
+    for (let i = 0; i < expiredKeys.length; i++) {
+      try {
+        storage.removeItem(expiredKeys[i]);
+      } catch (_) {
+        // 忽略单个键清理异常
+      }
+    }
+  }
+
+  function saveFormDraftToStorage(draft) {
+    const normalized = normalizeFormDraft(draft);
+    if (!normalized) return null;
+    try {
+      const storage = global.localStorage;
+      if (!storage || typeof storage.setItem !== 'function') return null;
+      const now = Date.now();
+      pruneExpiredFormDrafts(storage, now);
+      const draftId = now.toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+      storage.setItem(
+        FORM_DRAFT_STORAGE_PREFIX + draftId,
+        JSON.stringify(Object.assign({ createdAt: now }, normalized))
+      );
+      return draftId;
+    } catch (_) {
+      return null;
+    }
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -152,23 +226,24 @@
     }
   }
 
-  function supportsOptionalFaviconSetting(runtime, permissionsApi) {
-    const rt =
-      runtime !== undefined
-        ? runtime
-        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+  function hasDirectFaviconPermissionApi(permissionsApi) {
     const perms =
       permissionsApi !== undefined
         ? permissionsApi
         : (global.chrome && global.chrome.permissions) || null;
-    if (!getFaviconManifestCapability(rt).optional) {
-      return false;
-    }
     return Boolean(
       perms &&
         typeof perms.contains === 'function' &&
         typeof perms.request === 'function'
     );
+  }
+
+  function supportsOptionalFaviconSetting(runtime) {
+    const rt =
+      runtime !== undefined
+        ? runtime
+        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+    return getFaviconManifestCapability(rt).optional;
   }
 
   function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
@@ -350,43 +425,86 @@
     return boundaries;
   }
 
+  let dpBufA = new Int32Array(256);
+  let dpBufB = new Int32Array(256);
+
+  function ensureDpBuffers(size) {
+    if (dpBufA.length < size) {
+      let cap = dpBufA.length;
+      while (cap < size) cap *= 2;
+      dpBufA = new Int32Array(cap);
+      dpBufB = new Int32Array(cap);
+    }
+  }
+
+  function isSubsequence(text, query) {
+    const qLen = query.length;
+    const tLen = text.length;
+    if (qLen === 0) return true;
+    if (qLen > tLen) return false;
+    let qi = 0;
+    let qCh = query.charCodeAt(0);
+    for (let ti = 0; ti < tLen; ti++) {
+      if (text.charCodeAt(ti) === qCh) {
+        qi++;
+        if (qi === qLen) return true;
+        qCh = query.charCodeAt(qi);
+      }
+    }
+    return false;
+  }
+
   function findBestSubsequence(lowerText, compactQuery, boundaries, requireBoundary) {
     const m = compactQuery.length;
     const n = lowerText.length;
     if (m === 0 || m > n) return null;
 
-    let prevBest = new Array(n).fill(-1);
-    const firstCh = compactQuery[0];
+    ensureDpBuffers(n);
+    let prevBest = dpBufA;
+    let curBest = dpBufB;
+
+    const firstCh = compactQuery.charCodeAt(0);
+    let hasMatch = false;
     for (let i = 0; i < n; i++) {
-      if (lowerText[i] === firstCh && (!requireBoundary || boundaries[i])) {
+      if (lowerText.charCodeAt(i) === firstCh && (!requireBoundary || boundaries[i])) {
         prevBest[i] = i;
+        hasMatch = true;
+      } else {
+        prevBest[i] = -1;
       }
     }
+    if (!hasMatch) return null;
 
     for (let k = 1; k < m; k++) {
-      const ch = compactQuery[k];
-      const curBest = new Array(n).fill(-1);
+      const ch = compactQuery.charCodeAt(k);
       let prefixBest = -1;
+      hasMatch = false;
       for (let i = 0; i < n; i++) {
-        if (lowerText[i] === ch) {
+        let val = -1;
+        if (lowerText.charCodeAt(i) === ch) {
           if (requireBoundary) {
-            let bestStart = -1;
             if (i > 0 && prevBest[i - 1] !== -1) {
-              bestStart = prevBest[i - 1];
+              val = prevBest[i - 1];
             }
-            if (boundaries[i] && prefixBest !== -1 && prefixBest > bestStart) {
-              bestStart = prefixBest;
+            if (boundaries[i] && prefixBest !== -1 && prefixBest > val) {
+              val = prefixBest;
             }
-            curBest[i] = bestStart;
           } else if (prefixBest !== -1) {
-            curBest[i] = prefixBest;
+            val = prefixBest;
+          }
+          if (val !== -1) {
+            hasMatch = true;
           }
         }
+        curBest[i] = val;
         if (prevBest[i] > prefixBest) {
           prefixBest = prevBest[i];
         }
       }
+      if (!hasMatch) return null;
+      const tmp = prevBest;
       prevBest = curBest;
+      curBest = tmp;
     }
 
     let bestSpan = Infinity;
@@ -432,6 +550,10 @@
     }
 
     const lowerText = trimmedText.toLowerCase();
+    if (!isSubsequence(lowerText, compactQuery)) {
+      return 0;
+    }
+
     const boundaries = computeWordBoundaries(trimmedText);
     const boundaryMatch = findBestSubsequence(lowerText, compactQuery, boundaries, true);
     if (boundaryMatch) {
@@ -469,6 +591,7 @@
     if (!compactQuery) return 0;
 
     const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
+    if (nameScore >= SEARCH_TIER_EXACT) return nameScore;
     const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
     const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
 
@@ -489,9 +612,12 @@
       const item = items[i];
       if (!item) continue;
       const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
-      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
-      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
-      const score = nameScore >= urlScore ? nameScore : urlScore;
+      let score = nameScore;
+      if (nameScore < SEARCH_TIER_EXACT) {
+        const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+        const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+        if (urlScore > score) score = urlScore;
+      }
       if (score > 0) {
         scored.push({ item, score, index: i });
       }
@@ -510,12 +636,24 @@
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
 
+    const initialView =
+      opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list';
+    const initialEditingId =
+      initialView === 'form' &&
+      typeof opts.initialEditingId === 'string' &&
+      opts.initialEditingId.trim()
+        ? opts.initialEditingId.trim()
+        : null;
+    const initialFormDraft =
+      initialView === 'form' ? normalizeFormDraft(opts.initialFormDraft) : null;
+
     let state = {
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       faviconGranted: false,
-      view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
-      editingId: null,
+      view: initialView,
+      editingId: initialEditingId,
+      formDraft: initialFormDraft,
       confirmDelete: false,
       search: '',
       activeIndex: 0,
@@ -736,21 +874,58 @@
       });
     }
 
-    function openInTabForFileAction(targetView) {
+    function openInTabForFileAction(targetView, handoff) {
       if (global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL) {
-        const url =
-          global.chrome.runtime.getURL('popup/popup.html') +
-          '?tab=1&view=' +
-          encodeURIComponent(targetView || 'settings');
+        const params = new URLSearchParams();
+        params.set('tab', '1');
+        params.set('view', targetView || 'settings');
+        if (handoff && typeof handoff === 'object') {
+          if (typeof handoff.editingId === 'string' && handoff.editingId.trim()) {
+            params.set('edit', handoff.editingId.trim());
+          }
+          if (handoff.draft && typeof handoff.draft === 'object') {
+            const draftId = saveFormDraftToStorage(handoff.draft);
+            if (draftId) {
+              params.set('draft', draftId);
+            }
+          }
+        }
+        const url = global.chrome.runtime.getURL('popup/popup.html') + '?' + params.toString();
         global.chrome.tabs.create({ url, active: true });
         return true;
       }
       return false;
     }
 
-    function triggerFilePicker(inputEl, targetView) {
+    function openSettingsTabViaBackground(targetView) {
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.runtime || typeof global.chrome.runtime.sendMessage !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.runtime.sendMessage(
+            {
+              type: 'QLDOCK_OPEN_SETTINGS_TAB',
+              view: targetView || 'settings'
+            },
+            (resp) => {
+              if (global.chrome.runtime && global.chrome.runtime.lastError) {
+                resolve(false);
+                return;
+              }
+              resolve(Boolean(resp && resp.ok));
+            }
+          );
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    function triggerFilePicker(inputEl, targetView, handoff) {
       if (mode === 'popup') {
-        if (openInTabForFileAction(targetView)) {
+        if (openInTabForFileAction(targetView, handoff)) {
           return;
         }
       }
@@ -795,6 +970,12 @@
       }
     }
 
+    function notifyRender() {
+      if (typeof opts.onRender === 'function') {
+        opts.onRender();
+      }
+    }
+
     function showToast(msg) {
       state.toast = msg;
       renderToastOnly();
@@ -834,6 +1015,7 @@
       const cfg = options || {};
       state.view = 'list';
       state.editingId = null;
+      state.formDraft = null;
       state.confirmDelete = false;
       state.regDraft = null;
       if (cfg.resetActiveIndex) {
@@ -1021,7 +1203,7 @@
       a.remove();
     }
 
-    function finishAfterLaunch(item) {
+    function finishAfterLaunch(item, triggerEl) {
       state.activeIndex = 0;
       if (mode === 'dock' && !state.pinned && (state.search.trim() || state.searchFocused)) {
         state.search = '';
@@ -1037,13 +1219,16 @@
       } else if (itemsHostRef) {
         syncActiveItem(false);
       }
+      if (mode === 'dock' && !state.pinned && triggerEl && typeof triggerEl.blur === 'function') {
+        triggerEl.blur();
+      }
       showToast('正在打开 ' + item.name + '...');
       if (typeof opts.onLaunched === 'function') {
         opts.onLaunched(item);
       }
     }
 
-    async function handleLaunch(item) {
+    async function handleLaunch(item, triggerEl) {
       try {
         const check = protocol.validateUrl(item.url);
         if (!check.valid) {
@@ -1053,11 +1238,11 @@
         // 默认“原页静默直连”模式：在网页边缘点击自定义协议时直接于当前页拉起，绝不新开标签页
         if (check.kind === 'custom' && mode === 'dock' && state.settings.launchMode !== 'relay') {
           triggerDirectProtocolInPage(check.url);
-          finishAfterLaunch(item);
+          finishAfterLaunch(item, triggerEl);
           return;
         }
         await store.openLink(item);
-        finishAfterLaunch(item);
+        finishAfterLaunch(item, triggerEl);
       } catch (err) {
         showToast('打开失败：' + (err && err.message ? err.message : '未知错误'));
       }
@@ -1174,8 +1359,18 @@
       return header;
     }
 
+    let filteredCacheItems = null;
+    let filteredCacheSearch = null;
+    let filteredCacheResult = [];
+
     function getFilteredItems() {
-      return filterAndRankItems(state.items, state.search);
+      if (state.items === filteredCacheItems && state.search === filteredCacheSearch) {
+        return filteredCacheResult;
+      }
+      filteredCacheItems = state.items;
+      filteredCacheSearch = state.search;
+      filteredCacheResult = filterAndRankItems(state.items, state.search);
+      return filteredCacheResult;
     }
 
     function clearStaleSearch() {
@@ -1303,12 +1498,22 @@
         });
         input.addEventListener('keydown', (e) => {
           if (e.isComposing || e.keyCode === 229) return;
-          const matched = getFilteredItems();
-          if (matched.length === 0) return;
+          const key = e.key;
+          const isEnter = key === 'Enter';
           const isGrid = state.settings.layout !== 'list';
           const isEmptyInput = input.value.length === 0;
+          const isNavKey =
+            key === 'ArrowDown' ||
+            key === 'ArrowUp' ||
+            (isGrid && isEmptyInput && (key === 'ArrowLeft' || key === 'ArrowRight')) ||
+            (isEmptyInput && (key === 'Home' || key === 'End'));
 
-          if (e.key === 'Enter') {
+          if (!isEnter && !isNavKey) return;
+
+          const matched = getFilteredItems();
+          if (matched.length === 0) return;
+
+          if (isEnter) {
             e.preventDefault();
             const targetIdx =
               state.activeIndex >= 0 && state.activeIndex < matched.length ? state.activeIndex : 0;
@@ -1316,16 +1521,9 @@
             return;
           }
 
-          if (
-            e.key === 'ArrowDown' ||
-            e.key === 'ArrowUp' ||
-            (isGrid && isEmptyInput && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) ||
-            (isEmptyInput && (e.key === 'Home' || e.key === 'End'))
-          ) {
-            e.preventDefault();
-            state.activeIndex = computeNextActiveIndex(e.key, matched.length, isGrid);
-            syncActiveItem(true);
-          }
+          e.preventDefault();
+          state.activeIndex = computeNextActiveIndex(key, matched.length, isGrid);
+          syncActiveItem(true);
         });
         searchInputRef = input;
         searchBar.appendChild(input);
@@ -1374,7 +1572,7 @@
         launchBtn.type = 'button';
         launchBtn.title = item.name + '\n' + item.url;
         if (isActive) launchBtn.setAttribute('aria-current', 'true');
-        launchBtn.addEventListener('click', () => handleLaunch(item));
+        launchBtn.addEventListener('click', () => handleLaunch(item, launchBtn));
 
         launchBtn.appendChild(createAvatarNode(item, protocol, getFaviconOptions()));
         launchBtn.appendChild(buildLabelNode(item));
@@ -1496,17 +1694,27 @@
       const existing = state.editingId
         ? state.items.find((x) => x.id === state.editingId)
         : null;
+      const draft = state.formDraft;
+      state.formDraft = null;
 
       let formState = {
-        name: existing ? existing.name : '',
-        url: existing ? existing.url : '',
-        iconType: existing ? existing.iconType : 'auto'
+        name: draft ? draft.name : existing ? existing.name : '',
+        url: draft ? draft.url : existing ? existing.url : '',
+        iconType: draft ? draft.iconType : existing ? existing.iconType : 'auto'
       };
 
       // 按图标类型隔离草稿值，避免切换 Emoji / 图片图标时互相污染
       const iconDraft = {
-        emoji: existing && existing.iconType === 'emoji' ? existing.iconValue : '',
-        image: existing && existing.iconType === 'image' ? existing.iconValue : ''
+        emoji: draft
+          ? draft.iconDraft.emoji
+          : existing && existing.iconType === 'emoji'
+          ? existing.iconValue
+          : '',
+        image: draft
+          ? draft.iconDraft.image
+          : existing && existing.iconType === 'image'
+          ? existing.iconValue
+          : ''
       };
 
       const body = el('div', 'ql-body');
@@ -1700,7 +1908,18 @@
           uploadBtn.type = 'button';
           uploadBtn.title = mode === 'popup' ? '将在新标签页打开以便选择本地图片' : '选择本地图片并自动压缩';
           uploadBtn.addEventListener('click', () => {
-            triggerFilePicker(fileInput, 'form');
+            triggerFilePicker(fileInput, 'form', {
+              editingId: state.editingId,
+              draft: {
+                name: formState.name,
+                url: formState.url,
+                iconType: formState.iconType,
+                iconDraft: {
+                  emoji: iconDraft.emoji,
+                  image: iconDraft.image
+                }
+              }
+            });
           });
 
           row.appendChild(imgInput);
@@ -1986,7 +2205,7 @@
               value: true,
               label: '开启（自动图标）',
               title:
-                mode === 'popup' && !state.faviconGranted
+                (mode === 'popup' || mode === 'dock') && !state.faviconGranted
                   ? '将在新标签页打开以便授权网页图标权限'
                   : '使用浏览器本地缓存的网站图标（按需申请 favicon 权限）'
             }
@@ -2011,10 +2230,21 @@
               }
               return;
             }
+            if (mode === 'dock') {
+              const opened = await openSettingsTabViaBackground('settings');
+              if (!opened) {
+                showToast('无法打开设置页，请刷新当前网页或通过工具栏弹窗授权');
+              }
+              return;
+            }
             if (mode === 'popup') {
               if (openInTabForFileAction('settings')) {
                 return;
               }
+            }
+            if (!hasDirectFaviconPermissionApi()) {
+              showToast('当前环境不支持直接申请权限，请在扩展设置页中授权');
+              return;
             }
             const granted = await requestFaviconPermission();
             if (granted) {
@@ -2412,6 +2642,7 @@
         refreshCurrentPageStateAsync();
       }
       notifyLock();
+      notifyRender();
     }
 
     function refreshListInPlace() {
@@ -2473,7 +2704,10 @@
         state.items = data.items;
         state.settings = data.settings;
         state.faviconGranted = Boolean(data.faviconGranted);
-        if (supportsOptionalFaviconSetting()) {
+        if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
+          state.editingId = null;
+        }
+        if (supportsOptionalFaviconSetting() && hasDirectFaviconPermissionApi()) {
           const liveGranted = await queryFaviconPermission();
           state.faviconGranted = liveGranted;
           if (liveGranted !== Boolean(data.faviconGranted)) {
@@ -2494,6 +2728,9 @@
           setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
         }
       } catch (err) {
+        if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
+          state.editingId = null;
+        }
         render();
         if (typeof opts.onReady === 'function') {
           opts.onReady();
@@ -2566,6 +2803,8 @@
   global.QLDock.supportsOptionalFaviconSetting = supportsOptionalFaviconSetting;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
   global.QLDock.filterAndRankItems = filterAndRankItems;
+  global.QLDock.FORM_DRAFT_STORAGE_PREFIX = FORM_DRAFT_STORAGE_PREFIX;
+  global.QLDock.FORM_DRAFT_TTL_MS = FORM_DRAFT_TTL_MS;
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -2574,7 +2813,9 @@
       resolveCurrentPageCapture,
       supportsOptionalFaviconSetting,
       scoreShortcutItem,
-      filterAndRankItems
+      filterAndRankItems,
+      FORM_DRAFT_STORAGE_PREFIX,
+      FORM_DRAFT_TTL_MS
     };
   }
 })(globalThis);
