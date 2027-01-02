@@ -40,10 +40,16 @@ interface QLDockSettings {
   hiddenHosts: string[];
 }
 
+interface QLDockUsageRecord {
+  count: number;
+  lastUsedAt: string | number | Date;
+}
+
 interface QLDockChangeDelta {
   items?: QLDockItem[];
   settings?: QLDockSettings;
   faviconGranted?: boolean;
+  usage?: Record<string, QLDockUsageRecord>;
 }
 
 interface QLDockExportPayload {
@@ -77,14 +83,22 @@ interface QLDockStoreApi {
   STORAGE_KEY_SETTINGS: string;
   STORAGE_KEY_KNOWN_SCHEMES: string;
   STORAGE_KEY_FAVICON_GRANTED: string;
+  STORAGE_KEY_USAGE: string;
   DEFAULT_SETTINGS: QLDockSettings;
   SAMPLE_ITEMS: QLDockItemInput[];
   normalizeItem(raw: unknown): QLDockItem | null;
   normalizeSettings(raw: unknown): QLDockSettings;
+  normalizeUsageMap(raw: unknown): Record<string, QLDockUsageRecord>;
   isHostHidden(settings: QLDockSettings | null | undefined, hostname: string): boolean;
   loadItems(): Promise<QLDockItem[]>;
   loadSettings(): Promise<QLDockSettings>;
-  loadAll(): Promise<{ items: QLDockItem[]; settings: QLDockSettings; faviconGranted: boolean }>;
+  loadUsage(): Promise<Record<string, QLDockUsageRecord>>;
+  loadAll(): Promise<{
+    items: QLDockItem[];
+    settings: QLDockSettings;
+    faviconGranted: boolean;
+    usage: Record<string, QLDockUsageRecord>;
+  }>;
   getFaviconPermissionGranted(): Promise<boolean>;
   setFaviconPermissionGranted(granted: boolean): Promise<boolean>;
   saveSettings(partial: Partial<QLDockSettings>): Promise<QLDockSettings>;
@@ -97,6 +111,8 @@ interface QLDockStoreApi {
   addItemsBatch(rawItems: QLDockItemInput[]): Promise<{ added: QLDockItem[]; items: QLDockItem[] }>;
   updateItem(id: string, patch: QLDockItemInput): Promise<{ item: QLDockItem; items: QLDockItem[] }>;
   removeItem(id: string): Promise<QLDockItem[]>;
+  recordUsage(id: string, now?: string | number | Date | null): Promise<Record<string, QLDockUsageRecord>>;
+  clearUsage(): Promise<Record<string, QLDockUsageRecord>>;
   moveItem(id: string, direction: number): Promise<QLDockItem[]>;
   reorderItems(fromId: string, toId: string): Promise<QLDockItem[]>;
   addSampleItems(): Promise<QLDockItem[]>;
@@ -198,8 +214,19 @@ interface QLDockNamespace {
     options?: QLDockFaviconOptions
   ) => string | null;
   supportsOptionalFaviconSetting?: (runtime?: QLDockRuntimeLike | null) => boolean;
-  scoreShortcutItem?: (item: QLDockItem, query: string) => number;
-  filterAndRankItems?: (items: QLDockItem[], query: string) => QLDockItem[];
+  computeFrecencyBonus?: (record: QLDockUsageRecord | null | undefined, nowMs?: number) => number;
+  scoreShortcutItem?: (
+    item: QLDockItem,
+    query: string,
+    usageRecordOrMap?: QLDockUsageRecord | Record<string, QLDockUsageRecord> | null,
+    nowMs?: number
+  ) => number;
+  filterAndRankItems?: (
+    items: QLDockItem[],
+    query: string,
+    usageMap?: Record<string, QLDockUsageRecord> | null,
+    nowMs?: number
+  ) => QLDockItem[];
   FORM_DRAFT_STORAGE_PREFIX?: string;
   FORM_DRAFT_TTL_MS?: number;
 }

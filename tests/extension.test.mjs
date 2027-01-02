@@ -1003,7 +1003,7 @@ test('store 作用域读取与 onChange 增量同步：设置写入不读取/规
     assert.equal(Object.prototype.hasOwnProperty.call(receivedByTab[0].delta, 'settings'), false);
     assert.equal(receivedByTab[0].delta.items.length, 6);
 
-    // 4. updateItem / moveItem / reorderItems / removeItem 均仅读取 qldock_items_v1
+    // 4. updateItem / moveItem / reorderItems 仅读取 qldock_items_v1；removeItem 仅读取 qldock_items_v1 与 qldock_usage_v1
     const firstId = added.items[0].id;
     const secondId = added.items[1].id;
 
@@ -1024,7 +1024,7 @@ test('store 作用域读取与 onChange 增量同步：设置写入不读取/规
     getCalls.length = 0;
     validateUrlCalls = 0;
     await store.removeItem(added.item.id);
-    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS]]);
+    assert.deepEqual(getCalls, [[store.STORAGE_KEY_ITEMS, store.STORAGE_KEY_USAGE]]);
     // 仅有 loadItems() 对现有 6 项规范化 1 次，不会在写入时再跑 5 次
     assert.equal(validateUrlCalls, 6);
 
@@ -5612,5 +5612,328 @@ test('panel.js：优化后的 scoreShortcutItem 与 filterAndRankItems 在各层
     const expected = refFilterAndRank(dataset, q);
     assert.deepEqual(actual, expected, `filterAndRankItems mismatch for query=${JSON.stringify(q)}`);
   }
+});
+
+test('panel.js：frecency 频率加成、时间衰减、跨层级上界约束与空查询保持手动顺序', () => {
+  const panelMod = { exports: {} };
+  const ctx = {
+    module: panelMod,
+    exports: panelMod.exports,
+    Array,
+    Object,
+    Number,
+    Math,
+    RegExp,
+    String
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8'), ctx, { filename: 'shared/panel.js' });
+
+  const { computeFrecencyBonus, scoreShortcutItem, filterAndRankItems } = panelMod.exports;
+  assert.equal(typeof computeFrecencyBonus, 'function');
+  assert.equal(ctx.QLDock.computeFrecencyBonus, computeFrecencyBonus);
+
+  const NOW = Date.UTC(2027, 0, 15, 12, 0, 0);
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const namesOf = (list) => Array.from(list, (x) => x.name);
+
+  // 1. 同层级前缀匹配：高频/近期项排在未使用的靠前项之前（VLC vs VS Code）
+  const prefixItems = [
+    { id: 'vlc', name: 'VLC', url: 'vlc://' },
+    { id: 'vscode', name: 'VS Code', url: 'vscode://' },
+    { id: 'vim', name: 'Vim', url: 'vim://' }
+  ];
+  const usagePrefix = {
+    vscode: { count: 3, lastUsedAt: new Date(NOW - 5 * 60 * 1000).toISOString() }
+  };
+  assert.deepEqual(namesOf(filterAndRankItems(prefixItems, 'v', usagePrefix, NOW)), ['VS Code', 'VLC', 'Vim']);
+
+  // 同分同前缀项（Alpha / Amber / Atlas）：更高频项排在第一
+  const tieItems = [
+    { id: 'a1', name: 'Alpha', url: 'https://one.example.com' },
+    { id: 'a2', name: 'Amber', url: 'https://two.example.com' },
+    { id: 'a3', name: 'Atlas', url: 'https://three.example.com' }
+  ];
+  const tieUsage = {
+    a3: { count: 5, lastUsedAt: new Date(NOW).toISOString() },
+    a2: { count: 2, lastUsedAt: new Date(NOW).toISOString() }
+  };
+  assert.deepEqual(namesOf(filterAndRankItems(tieItems, 'a', tieUsage, NOW)), ['Atlas', 'Amber', 'Alpha']);
+
+  // 2. 时间衰减：近期频繁使用的新项超越数月未用的旧高频项
+  const decayUsage = {
+    a1: { count: 120, lastUsedAt: new Date(NOW - 90 * DAY_MS).toISOString() },
+    a3: { count: 2, lastUsedAt: new Date(NOW - 2 * 60 * 60 * 1000).toISOString() }
+  };
+  assert.ok(
+    computeFrecencyBonus(decayUsage.a3, NOW) > computeFrecencyBonus(decayUsage.a1, NOW),
+    '近期使用的项应获得高于 90 天前旧项的 frecency 加成'
+  );
+  assert.deepEqual(namesOf(filterAndRankItems(tieItems, 'a', decayUsage, NOW)), ['Atlas', 'Alpha', 'Amber']);
+
+  // 3. 严格低于 1000 分层级间距：超高频弱模糊子序列绝不超越精确/前缀/词边界/连续子串匹配
+  const tierItems = [
+    { id: 'subseq', name: 'Version control', url: 'https://example.com/1' },
+    { id: 'substr', name: 'avscb', url: 'https://example.com/2' },
+    { id: 'boundary', name: 'Visual Studio Code', url: 'https://example.com/3' },
+    { id: 'prefix', name: 'VSCode', url: 'https://example.com/4' },
+    { id: 'exact', name: 'VSC', url: 'https://example.com/5' }
+  ];
+  const extremeUsage = {
+    subseq: { count: 1000000, lastUsedAt: new Date(NOW).toISOString() },
+    substr: { count: 1000000, lastUsedAt: new Date(NOW).toISOString() },
+    boundary: { count: 1000000, lastUsedAt: new Date(NOW).toISOString() },
+    prefix: { count: 1000000, lastUsedAt: new Date(NOW).toISOString() }
+  };
+  const maxBonus = computeFrecencyBonus(extremeUsage.subseq, NOW);
+  assert.ok(maxBonus > 0 && maxBonus < 450, `frecency 加成应严格小于 450，实际为 ${maxBonus}`);
+  assert.deepEqual(
+    namesOf(filterAndRankItems(tierItems, 'vsc', extremeUsage, NOW)),
+    ['VSC', 'VSCode', 'Visual Studio Code', 'avscb', 'Version control']
+  );
+
+  // 未匹配文本的项即使有极高使用次数也必须返回 0 分
+  assert.equal(scoreShortcutItem(tierItems[0], 'zzzz', extremeUsage, NOW), 0);
+
+  // 4. 空查询与纯空白查询即使存在 usage 数据也原样返回 items 引用与手动顺序
+  assert.equal(filterAndRankItems(tieItems, '', tieUsage, NOW), tieItems);
+  assert.equal(filterAndRankItems(tieItems, '   \t\n ', tieUsage, NOW), tieItems);
+
+  // 5. 异常/畸形记录与未来时间戳安全处理
+  assert.equal(computeFrecencyBonus(null, NOW), 0);
+  assert.equal(computeFrecencyBonus({ count: 0, lastUsedAt: new Date(NOW).toISOString() }, NOW), 0);
+  assert.equal(computeFrecencyBonus({ count: -3, lastUsedAt: new Date(NOW).toISOString() }, NOW), 0);
+  assert.equal(computeFrecencyBonus({ count: 5, lastUsedAt: 'not-a-date' }, NOW), 0);
+  const futureBonus = computeFrecencyBonus({ count: 10, lastUsedAt: new Date(NOW + 10 * DAY_MS).toISOString() }, NOW);
+  const zeroElapsedBonus = computeFrecencyBonus({ count: 10, lastUsedAt: new Date(NOW).toISOString() }, NOW);
+  assert.equal(futureBonus, zeroElapsedBonus);
+});
+
+test('store.js：独立 qldock_usage_v1 存储、并发串行写入、删除与导入清理、导出排除及 onChange 同步', async () => {
+  const { mockChrome, storageData } = createMockChrome();
+  const getCalls = [];
+  const setCalls = [];
+  const origGet = mockChrome.storage.local.get.bind(mockChrome.storage.local);
+  const origSet = mockChrome.storage.local.set.bind(mockChrome.storage.local);
+  mockChrome.storage.local.get = (keys, cb) => {
+    getCalls.push(Array.isArray(keys) ? keys.slice() : [keys]);
+    return origGet(keys, cb);
+  };
+  mockChrome.storage.local.set = (payload, cb) => {
+    setCalls.push(Object.keys(payload));
+    return origSet(payload, cb);
+  };
+  globalThis.chrome = mockChrome;
+
+  const { added } = await store.addItemsBatch([
+    { name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' },
+    { name: 'VLC', url: 'vlc://', iconType: 'emoji', iconValue: '🎬' }
+  ]);
+  const [vscode, vlc] = added;
+
+  const deltas = [];
+  const unsub = store.onChange((delta) => deltas.push(delta));
+
+  // 1. 并发 recordUsage 串行递增，且绝不改写 qldock_items_v1
+  setCalls.length = 0;
+  getCalls.length = 0;
+  const t1 = '2027-01-10T08:00:00.000Z';
+  const t2 = '2027-01-10T09:00:00.000Z';
+  const t3 = '2027-01-10T10:00:00.000Z';
+  await Promise.all([
+    store.recordUsage(vscode.id, t1),
+    store.recordUsage(vscode.id, t2),
+    store.recordUsage(vlc.id, t3)
+  ]);
+
+  assert.equal(
+    setCalls.every((keys) => keys.length === 1 && keys[0] === store.STORAGE_KEY_USAGE),
+    true,
+    'recordUsage 不应改写 qldock_items_v1'
+  );
+  const loadedUsage = await store.loadUsage();
+  assert.deepEqual(loadedUsage, {
+    [vscode.id]: { count: 2, lastUsedAt: t2 },
+    [vlc.id]: { count: 1, lastUsedAt: t3 }
+  });
+  assert.equal(deltas.length, 3);
+  assert.equal(Object.prototype.hasOwnProperty.call(deltas[2], 'usage'), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(deltas[2], 'items'), false);
+  assert.deepEqual(deltas[2].usage, loadedUsage);
+
+  // 2. buildExportPayload 不包含 transient usage 统计
+  const allData = await store.loadAll();
+  assert.deepEqual(allData.usage, loadedUsage);
+  const exported = store.buildExportPayload(allData.items, allData.settings);
+  assert.equal(Object.prototype.hasOwnProperty.call(exported, 'usage'), false);
+  assert.equal(exported.items.every((it) => !Object.prototype.hasOwnProperty.call(it, 'count') && !Object.prototype.hasOwnProperty.call(it, 'lastUsedAt')), true);
+
+  // 3. removeItem 仅清理被删除项的 usage，保留其他项
+  await store.removeItem(vscode.id);
+  assert.deepEqual(await store.loadUsage(), {
+    [vlc.id]: { count: 1, lastUsedAt: t3 }
+  });
+  assert.deepEqual(storageData[store.STORAGE_KEY_USAGE], {
+    [vlc.id]: { count: 1, lastUsedAt: t3 }
+  });
+
+  // 4. importFromJson 替换列表时清空旧 usage 统计
+  await store.importFromJson(JSON.stringify(exported));
+  assert.deepEqual(await store.loadUsage(), {});
+
+  // 5. clearUsage 清空所有记录
+  await store.recordUsage(vlc.id, t3);
+  assert.equal((await store.loadUsage())[vlc.id].count, 1);
+  await store.clearUsage();
+  assert.deepEqual(await store.loadUsage(), {});
+
+  unsub();
+});
+
+test('panel.js：直连与中转启动记录使用频率、跨视图同步、存储失败不阻断启动及设置页重置按钮', async () => {
+  const { mockChrome, storageData, createdTabs } = createMockChrome();
+  const { doc: dockDoc, win: dockWin } = createMiniDom();
+  const { doc: popupDoc, win: popupWin } = createMiniDom();
+
+  function createPanelCtx(doc, win) {
+    const ctx = {
+      chrome: mockChrome,
+      document: doc,
+      window: win,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      Set,
+      Array,
+      Object,
+      Number,
+      Math,
+      Promise,
+      Error,
+      console
+    };
+    ctx.globalThis = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+    for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+    }
+    return ctx;
+  }
+
+  const dockCtx = createPanelCtx(dockDoc, dockWin);
+  const popupCtx = createPanelCtx(popupDoc, popupWin);
+
+  const bgCtx = {
+    chrome: mockChrome,
+    QLDock: dockCtx.QLDock,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), bgCtx);
+
+  const { added } = await dockCtx.QLDock.store.addItemsBatch([
+    { name: 'VLC', url: 'vlc://', iconType: 'auto' },
+    { name: 'VS Code', url: 'vscode://', iconType: 'auto' },
+    { name: 'Vercel', url: 'https://vercel.com', iconType: 'auto' }
+  ]);
+  const [vlc, vscode, vercel] = added;
+
+  const dockContainer = dockDoc.createElement('div');
+  const popupContainer = popupDoc.createElement('div');
+  const dockApi = dockCtx.QLDock.mountPanel(dockContainer, { mode: 'dock' });
+  const popupApi = popupCtx.QLDock.mountPanel(popupContainer, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 在 popup 中输入前缀 "v"，初始按静态覆盖度排：VLC (len 3) > Vercel (len 6) > VS Code (len 7)
+  const popupSearch = popupContainer.querySelector('.ql-input');
+  popupSearch.value = 'v';
+  popupSearch.dispatchEvent({ type: 'input', target: popupSearch, bubbles: true });
+  assert.deepEqual(
+    popupContainer.querySelectorAll('.ql-card-name').map((n) => n.textContent),
+    ['VLC', 'Vercel', 'VS Code']
+  );
+
+  // 1. 在 dock 中以原页直连模式点击启动 VS Code（custom protocol + direct mode）
+  const dockLaunchBtns = dockContainer.querySelectorAll('.ql-card-launch');
+  dockLaunchBtns[1].click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(storageData.qldock_usage_v1[vscode.id].count, 1);
+  assert.equal(typeof storageData.qldock_usage_v1[vscode.id].lastUsedAt, 'string');
+  assert.equal(createdTabs.length, 0, 'dock 直连模式不应新开标签页');
+
+  // 跨视图同步：popup 当前正在搜索 "v"，已自动刷新将 VS Code 排到第一
+  assert.deepEqual(
+    popupContainer.querySelectorAll('.ql-card-name').map((n) => n.textContent),
+    ['VS Code', 'VLC', 'Vercel']
+  );
+
+  // 2. 在 popup 中启动网页链接 Vercel（openLink 模式）多次后超越 VS Code
+  popupContainer.querySelectorAll('.ql-card-launch').find((b) => b.title.startsWith('Vercel')).click();
+  await new Promise((r) => setTimeout(r, 30));
+  popupContainer.querySelectorAll('.ql-card-launch').find((b) => b.title.startsWith('Vercel')).click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(createdTabs.length, 2);
+  assert.equal(storageData.qldock_usage_v1[vercel.id].count, 2);
+  assert.deepEqual(
+    popupContainer.querySelectorAll('.ql-card-name').map((n) => n.textContent),
+    ['Vercel', 'VS Code', 'VLC']
+  );
+
+  // 3. 空搜索时保持手动顺序不变（VLC, VS Code, Vercel）
+  popupSearch.value = '';
+  popupSearch.dispatchEvent({ type: 'input', target: popupSearch, bubbles: true });
+  assert.deepEqual(
+    popupContainer.querySelectorAll('.ql-card-name').map((n) => n.textContent),
+    ['VLC', 'VS Code', 'Vercel']
+  );
+
+  // 4. 写入 usage 发生 QUOTA_BYTES 错误时不阻断或报错快捷方式启动
+  const origRecordUsage = popupCtx.QLDock.store.recordUsage;
+  popupCtx.QLDock.store.recordUsage = () => Promise.reject(new Error('QUOTA_BYTES quota exceeded'));
+  try {
+    popupContainer.querySelectorAll('.ql-card-launch')[2].click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(createdTabs.length, 3, 'usage 存储失败不应阻断 openLink 启动');
+    const toast = popupContainer.querySelector('.ql-toast');
+    assert.ok(toast && toast.textContent.includes('正在打开 Vercel'), '启动成功提示不应被 usage 失败覆盖');
+  } finally {
+    popupCtx.QLDock.store.recordUsage = origRecordUsage;
+  }
+
+  // 5. 设置页点击「重置使用频率统计」清空本地统计、弹出提示并恢复静态排序
+  const settingsContainer = popupDoc.createElement('div');
+  const settingsApi = popupCtx.QLDock.mountPanel(settingsContainer, { mode: 'tab', initialView: 'settings' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const resetUsageBtn = settingsContainer.querySelectorAll('button').find((b) => b.textContent === '重置使用频率统计');
+  assert.ok(resetUsageBtn, '设置页应渲染「重置使用频率统计」按钮');
+  resetUsageBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.deepEqual(storageData.qldock_usage_v1, {});
+  const settingsToast = settingsContainer.querySelector('.ql-toast');
+  assert.ok(settingsToast && settingsToast.textContent.includes('已重置使用频率统计'));
+
+  // 恢复默认静态排序：VLC > Vercel > VS Code
+  popupSearch.value = 'v';
+  popupSearch.dispatchEvent({ type: 'input', target: popupSearch, bubbles: true });
+  assert.deepEqual(
+    popupContainer.querySelectorAll('.ql-card-name').map((n) => n.textContent),
+    ['VLC', 'Vercel', 'VS Code']
+  );
+
+  settingsApi.destroy();
+  popupApi.destroy();
+  dockApi.destroy();
 });
 

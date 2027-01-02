@@ -5,6 +5,7 @@
   const STORAGE_KEY_SETTINGS = 'qldock_settings_v1';
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
   const STORAGE_KEY_FAVICON_GRANTED = 'qldock_favicon_granted_v1';
+  const STORAGE_KEY_USAGE = 'qldock_usage_v1';
 
   /** @type {QLDockSettings} */
   const DEFAULT_SETTINGS = {
@@ -199,6 +200,48 @@
     return rawItems.map(normalizeItem).filter(Boolean);
   }
 
+  function parseUsageTimestamp(raw) {
+    if (raw instanceof Date) {
+      const ms = raw.getTime();
+      return Number.isFinite(ms) ? ms : NaN;
+    }
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) ? raw : NaN;
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+      const ms = Date.parse(raw);
+      return Number.isFinite(ms) ? ms : NaN;
+    }
+    return NaN;
+  }
+
+  /**
+   * @param {unknown} raw
+   * @returns {Record<string, QLDockUsageRecord>}
+   */
+  function normalizeUsageMap(raw) {
+    /** @type {Record<string, QLDockUsageRecord>} */
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return out;
+    }
+    for (const key of Object.keys(raw)) {
+      const id = typeof key === 'string' ? key.trim() : '';
+      if (!id) continue;
+      const entry = raw[key];
+      if (!entry || typeof entry !== 'object') continue;
+      const count = Math.floor(Number(entry.count));
+      if (!Number.isFinite(count) || count < 1) continue;
+      const ts = parseUsageTimestamp(entry.lastUsedAt);
+      if (!Number.isFinite(ts)) continue;
+      out[id] = {
+        count,
+        lastUsedAt: new Date(ts).toISOString()
+      };
+    }
+    return out;
+  }
+
   async function loadItems() {
     const data = await storageGet([STORAGE_KEY_ITEMS]);
     return normalizeItemsList(data[STORAGE_KEY_ITEMS]);
@@ -209,12 +252,23 @@
     return normalizeSettings(data[STORAGE_KEY_SETTINGS]);
   }
 
+  async function loadUsage() {
+    const data = await storageGet([STORAGE_KEY_USAGE]);
+    return normalizeUsageMap(data[STORAGE_KEY_USAGE]);
+  }
+
   async function loadAll() {
-    const data = await storageGet([STORAGE_KEY_ITEMS, STORAGE_KEY_SETTINGS, STORAGE_KEY_FAVICON_GRANTED]);
+    const data = await storageGet([
+      STORAGE_KEY_ITEMS,
+      STORAGE_KEY_SETTINGS,
+      STORAGE_KEY_FAVICON_GRANTED,
+      STORAGE_KEY_USAGE
+    ]);
     const items = normalizeItemsList(data[STORAGE_KEY_ITEMS]);
     const settings = normalizeSettings(data[STORAGE_KEY_SETTINGS]);
     const faviconGranted = Boolean(data[STORAGE_KEY_FAVICON_GRANTED]);
-    return { items, settings, faviconGranted };
+    const usage = normalizeUsageMap(data[STORAGE_KEY_USAGE]);
+    return { items, settings, faviconGranted, usage };
   }
 
   async function getFaviconPermissionGranted() {
@@ -314,10 +368,47 @@
 
   function removeItem(id) {
     return enqueueWrite(async () => {
-      const items = await loadItems();
+      const data = await storageGet([STORAGE_KEY_ITEMS, STORAGE_KEY_USAGE]);
+      const items = normalizeItemsList(data[STORAGE_KEY_ITEMS]);
       const next = items.filter((x) => x.id !== id);
-      await storageSet({ [STORAGE_KEY_ITEMS]: next });
+      const payload = { [STORAGE_KEY_ITEMS]: next };
+      const usage = normalizeUsageMap(data[STORAGE_KEY_USAGE]);
+      if (typeof id === 'string' && Object.prototype.hasOwnProperty.call(usage, id)) {
+        delete usage[id];
+        payload[STORAGE_KEY_USAGE] = usage;
+      }
+      await storageSet(payload);
       return next;
+    });
+  }
+
+  /**
+   * @param {string} id
+   * @param {string | number | Date | null} [now]
+   * @returns {Promise<Record<string, QLDockUsageRecord>>}
+   */
+  function recordUsage(id, now) {
+    return enqueueWrite(async () => {
+      const key = typeof id === 'string' ? id.trim() : '';
+      const usage = await loadUsage();
+      if (!key) return usage;
+      const parsedNow = now !== undefined && now !== null ? parseUsageTimestamp(now) : Date.now();
+      const ts = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+      const prev = Object.prototype.hasOwnProperty.call(usage, key) ? usage[key] : null;
+      const nextCount = (prev ? prev.count : 0) + 1;
+      usage[key] = {
+        count: nextCount,
+        lastUsedAt: new Date(ts).toISOString()
+      };
+      await storageSet({ [STORAGE_KEY_USAGE]: usage });
+      return usage;
+    });
+  }
+
+  function clearUsage() {
+    return enqueueWrite(async () => {
+      await storageSet({ [STORAGE_KEY_USAGE]: {} });
+      return {};
     });
   }
 
@@ -460,7 +551,10 @@
   function importFromJson(jsonText) {
     return enqueueWrite(async () => {
       const { items, settings } = parseImportPayload(jsonText);
-      const payload = { [STORAGE_KEY_ITEMS]: items };
+      const payload = {
+        [STORAGE_KEY_ITEMS]: items,
+        [STORAGE_KEY_USAGE]: {}
+      };
       if (settings) {
         payload[STORAGE_KEY_SETTINGS] = settings;
       }
@@ -479,7 +573,8 @@
       const hasItems = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_ITEMS);
       const hasSettings = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_SETTINGS);
       const hasFaviconGranted = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_FAVICON_GRANTED);
-      if (!hasItems && !hasSettings && !hasFaviconGranted) return;
+      const hasUsage = Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_USAGE);
+      if (!hasItems && !hasSettings && !hasFaviconGranted && !hasUsage) return;
       const delta = {};
       if (hasItems) {
         delta.items = normalizeItemsList(changes[STORAGE_KEY_ITEMS] && changes[STORAGE_KEY_ITEMS].newValue);
@@ -491,6 +586,9 @@
         delta.faviconGranted = Boolean(
           changes[STORAGE_KEY_FAVICON_GRANTED] && changes[STORAGE_KEY_FAVICON_GRANTED].newValue
         );
+      }
+      if (hasUsage) {
+        delta.usage = normalizeUsageMap(changes[STORAGE_KEY_USAGE] && changes[STORAGE_KEY_USAGE].newValue);
       }
       try {
         const result = callback(delta);
@@ -571,13 +669,16 @@
     STORAGE_KEY_SETTINGS,
     STORAGE_KEY_KNOWN_SCHEMES,
     STORAGE_KEY_FAVICON_GRANTED,
+    STORAGE_KEY_USAGE,
     DEFAULT_SETTINGS,
     SAMPLE_ITEMS,
     normalizeItem,
     normalizeSettings,
+    normalizeUsageMap,
     isHostHidden,
     loadItems,
     loadSettings,
+    loadUsage,
     loadAll,
     getFaviconPermissionGranted,
     setFaviconPermissionGranted,
@@ -591,6 +692,8 @@
     addItemsBatch,
     updateItem,
     removeItem,
+    recordUsage,
+    clearUsage,
     moveItem,
     reorderItems,
     addSampleItems,
