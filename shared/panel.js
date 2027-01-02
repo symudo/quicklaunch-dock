@@ -731,7 +731,7 @@
       a.remove();
     }
 
-    function finishAfterLaunch(item) {
+    function finishAfterLaunch(item, triggerEl) {
       state.activeIndex = 0;
       if (mode === 'dock' && !state.pinned && (state.search.trim() || state.searchFocused)) {
         state.search = '';
@@ -747,13 +747,16 @@
       } else if (itemsHostRef) {
         syncActiveItem(false);
       }
+      if (mode === 'dock' && !state.pinned && triggerEl && typeof triggerEl.blur === 'function') {
+        triggerEl.blur();
+      }
       showToast('正在打开 ' + item.name + '...');
       if (typeof opts.onLaunched === 'function') {
         opts.onLaunched(item);
       }
     }
 
-    async function handleLaunch(item) {
+    async function handleLaunch(item, triggerEl) {
       try {
         const check = protocol.validateUrl(item.url);
         if (!check.valid) {
@@ -763,11 +766,11 @@
         // 默认“原页静默直连”模式：在网页边缘点击自定义协议时直接于当前页拉起，绝不新开标签页
         if (check.kind === 'custom' && mode === 'dock' && state.settings.launchMode !== 'relay') {
           triggerDirectProtocolInPage(check.url);
-          finishAfterLaunch(item);
+          finishAfterLaunch(item, triggerEl);
           return;
         }
         await store.openLink(item);
-        finishAfterLaunch(item);
+        finishAfterLaunch(item, triggerEl);
       } catch (err) {
         showToast('打开失败：' + (err && err.message ? err.message : '未知错误'));
       }
@@ -1041,7 +1044,7 @@
         launchBtn.type = 'button';
         launchBtn.title = item.name + '\n' + item.url;
         if (isActive) launchBtn.setAttribute('aria-current', 'true');
-        launchBtn.addEventListener('click', () => handleLaunch(item));
+        launchBtn.addEventListener('click', () => handleLaunch(item, launchBtn));
 
         launchBtn.appendChild(createAvatarNode(item, protocol, getFaviconOptions()));
         launchBtn.appendChild(buildLabelNode(item));
