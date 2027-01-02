@@ -204,7 +204,9 @@
         if (panelApi && typeof panelApi.focusPrimary === 'function') {
           panelApi.focusPrimary();
         } else {
-          const firstFocusable = drawer.querySelector('input, button, [tabindex]:not([tabindex="-1"])');
+          const firstFocusable = /** @type {HTMLElement | null} */ (
+            drawer.querySelector('input, button, [tabindex]:not([tabindex="-1"])')
+          );
           if (firstFocusable) firstFocusable.focus();
         }
       };

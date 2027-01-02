@@ -1,5 +1,16 @@
 # AGENTS.md
 
+## 本地验证
+
+提交或合并改动前，在仓库根目录执行以下本地检查并确认全部通过：
+
+```bash
+npm ci
+npm run typecheck
+node --test tests/*.test.mjs
+node scripts/build.mjs
+```
+
 ## PR 处理规范
 
 处理 PR 时按以下规则执行：

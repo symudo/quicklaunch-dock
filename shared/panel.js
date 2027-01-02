@@ -200,7 +200,7 @@
           ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
           resolve(canvas.toDataURL('image/png'));
         };
-        img.src = reader.result;
+        img.src = typeof reader.result === 'string' ? reader.result : '';
       };
       reader.readAsDataURL(file);
     });
@@ -226,6 +226,10 @@
     }
   }
 
+  /**
+   * @param {QLDockPermissionsLike | null} [permissionsApi]
+   * @returns {boolean}
+   */
   function hasDirectFaviconPermissionApi(permissionsApi) {
     const perms =
       permissionsApi !== undefined
@@ -238,6 +242,10 @@
     );
   }
 
+  /**
+   * @param {QLDockRuntimeLike | null} [runtime]
+   * @returns {boolean}
+   */
   function supportsOptionalFaviconSetting(runtime) {
     const rt =
       runtime !== undefined
@@ -246,6 +254,13 @@
     return getFaviconManifestCapability(rt).optional;
   }
 
+  /**
+   * @param {string} rawUrl
+   * @param {QLDockProtocolApi} protocol
+   * @param {QLDockRuntimeLike | null} [runtime]
+   * @param {QLDockFaviconOptions} [options]
+   * @returns {string | null}
+   */
   function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
     if (!protocol || typeof protocol.validateUrl !== 'function') {
       return null;
@@ -369,6 +384,8 @@
   const SEARCH_TIER_SUBSTRING = 2000;
   const SEARCH_TIER_SUBSEQUENCE = 1000;
   const SEARCH_URL_PENALTY = 500;
+  const FRECENCY_MAX_BONUS = 450;
+  const FRECENCY_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
   const SEARCH_SEPARATOR_RE = /[\s\-_./\\:;,()[\]{}+&@#?=|~"'`!<>^*%$\u3000\u00b7\u2014\uff1a\uff08\uff09\u3010\u3011\u3001\uff0c\u3002]/;
 
   function isAsciiUpper(ch) {
@@ -582,7 +599,62 @@
     return 0;
   }
 
-  function scoreShortcutItem(item, query) {
+  /**
+   * @param {QLDockUsageRecord | null | undefined} record
+   * @param {number} [nowMs]
+   * @returns {number}
+   */
+  function computeFrecencyBonus(record, nowMs) {
+    if (!record || typeof record !== 'object') return 0;
+    const count = Math.floor(Number(record.count));
+    if (!Number.isFinite(count) || count < 1) return 0;
+    const rawTs = record.lastUsedAt;
+    const lastUsedMs =
+      typeof rawTs === 'number'
+        ? rawTs
+        : typeof rawTs === 'string' && rawTs.trim()
+        ? Date.parse(rawTs)
+        : rawTs instanceof Date
+        ? rawTs.getTime()
+        : NaN;
+    if (!Number.isFinite(lastUsedMs)) return 0;
+
+    const effectiveNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const elapsedMs = Math.max(0, effectiveNow - lastUsedMs);
+    const freqLog = Math.log1p(count);
+    const freqFactor = freqLog / (freqLog + 2);
+    const recencyDecay = Math.pow(0.5, elapsedMs / FRECENCY_HALF_LIFE_MS);
+    return FRECENCY_MAX_BONUS * freqFactor * recencyDecay;
+  }
+
+  function resolveUsageRecord(item, usageRecordOrMap) {
+    if (!usageRecordOrMap || typeof usageRecordOrMap !== 'object') return null;
+    if (
+      typeof usageRecordOrMap.count === 'number' &&
+      (typeof usageRecordOrMap.lastUsedAt === 'string' ||
+        typeof usageRecordOrMap.lastUsedAt === 'number' ||
+        usageRecordOrMap.lastUsedAt instanceof Date)
+    ) {
+      return usageRecordOrMap;
+    }
+    if (
+      item &&
+      typeof item.id === 'string' &&
+      Object.prototype.hasOwnProperty.call(usageRecordOrMap, item.id)
+    ) {
+      return usageRecordOrMap[item.id];
+    }
+    return null;
+  }
+
+  /**
+   * @param {QLDockItem} item
+   * @param {string} query
+   * @param {QLDockUsageRecord | Record<string, QLDockUsageRecord> | null} [usageRecordOrMap]
+   * @param {number} [nowMs]
+   * @returns {number}
+   */
+  function scoreShortcutItem(item, query, usageRecordOrMap, nowMs) {
     if (!item || typeof query !== 'string') return 0;
     const trimmed = query.trim();
     if (!trimmed) return 0;
@@ -591,14 +663,26 @@
     if (!compactQuery) return 0;
 
     const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
-    if (nameScore >= SEARCH_TIER_EXACT) return nameScore;
-    const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
-    const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+    let baseScore = nameScore;
+    if (nameScore < SEARCH_TIER_EXACT) {
+      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+      if (urlScore > baseScore) baseScore = urlScore;
+    }
+    if (baseScore <= 0) return 0;
 
-    return nameScore >= urlScore ? nameScore : urlScore;
+    const usageRecord = resolveUsageRecord(item, usageRecordOrMap);
+    return baseScore + computeFrecencyBonus(usageRecord, nowMs);
   }
 
-  function filterAndRankItems(items, query) {
+  /**
+   * @param {QLDockItem[]} items
+   * @param {string} query
+   * @param {Record<string, QLDockUsageRecord> | null} [usageMap]
+   * @param {number} [nowMs]
+   * @returns {QLDockItem[]}
+   */
+  function filterAndRankItems(items, query, usageMap, nowMs) {
     if (!Array.isArray(items)) return [];
     const trimmed = typeof query === 'string' ? query.trim() : '';
     if (!trimmed) return items;
@@ -607,18 +691,25 @@
     const compactQuery = trimmed.replace(/\s+/g, '').toLowerCase();
     if (!compactQuery) return items;
 
+    const hasUsageMap = Boolean(usageMap && typeof usageMap === 'object');
+    const effectiveNow = hasUsageMap ? (Number.isFinite(nowMs) ? nowMs : Date.now()) : 0;
     const scored = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       if (!item) continue;
       const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
-      let score = nameScore;
+      let baseScore = nameScore;
       if (nameScore < SEARCH_TIER_EXACT) {
         const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
         const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
-        if (urlScore > score) score = urlScore;
+        if (urlScore > baseScore) baseScore = urlScore;
       }
-      if (score > 0) {
+      if (baseScore > 0) {
+        const usageRecord =
+          hasUsageMap && typeof item.id === 'string' && Object.prototype.hasOwnProperty.call(usageMap, item.id)
+            ? usageMap[item.id]
+            : null;
+        const score = baseScore + (usageRecord ? computeFrecencyBonus(usageRecord, effectiveNow) : 0);
         scored.push({ item, score, index: i });
       }
     }
@@ -627,6 +718,11 @@
     return scored.map((entry) => entry.item);
   }
 
+  /**
+   * @param {HTMLElement} container
+   * @param {QLDockPanelOptions} [options]
+   * @returns {QLDockPanelApi}
+   */
   function mountPanel(container, options) {
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
@@ -651,6 +747,7 @@
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       faviconGranted: false,
+      usage: {},
       view: initialView,
       editingId: initialEditingId,
       formDraft: initialFormDraft,
@@ -769,7 +866,8 @@
     regFileInput.addEventListener('change', async (e) => {
       state.filePicking = false;
       notifyLock();
-      const file = e.target.files && e.target.files[0];
+      const target = /** @type {HTMLInputElement} */ (e.target);
+      const file = target.files && target.files[0];
       regFileInput.value = '';
       if (!file) return;
       await handleRegFileSelected(file);
@@ -1228,6 +1326,27 @@
       }
     }
 
+    function recordItemUsage(item) {
+      if (!item || typeof item.id !== 'string' || !item.id || typeof store.recordUsage !== 'function') {
+        return;
+      }
+      const nowMs = Date.now();
+      const prev =
+        state.usage && Object.prototype.hasOwnProperty.call(state.usage, item.id)
+          ? state.usage[item.id]
+          : null;
+      const nextCount = (prev && Number.isFinite(prev.count) ? prev.count : 0) + 1;
+      state.usage = Object.assign({}, state.usage, {
+        [item.id]: {
+          count: nextCount,
+          lastUsedAt: new Date(nowMs).toISOString()
+        }
+      });
+      try {
+        Promise.resolve(store.recordUsage(item.id, nowMs)).catch(() => {});
+      } catch (_) {}
+    }
+
     async function handleLaunch(item, triggerEl) {
       try {
         const check = protocol.validateUrl(item.url);
@@ -1238,10 +1357,12 @@
         // 默认“原页静默直连”模式：在网页边缘点击自定义协议时直接于当前页拉起，绝不新开标签页
         if (check.kind === 'custom' && mode === 'dock' && state.settings.launchMode !== 'relay') {
           triggerDirectProtocolInPage(check.url);
+          recordItemUsage(item);
           finishAfterLaunch(item, triggerEl);
           return;
         }
         await store.openLink(item);
+        recordItemUsage(item);
         finishAfterLaunch(item, triggerEl);
       } catch (err) {
         showToast('打开失败：' + (err && err.message ? err.message : '未知错误'));
@@ -1361,15 +1482,21 @@
 
     let filteredCacheItems = null;
     let filteredCacheSearch = null;
+    let filteredCacheUsage = null;
     let filteredCacheResult = [];
 
     function getFilteredItems() {
-      if (state.items === filteredCacheItems && state.search === filteredCacheSearch) {
+      if (
+        state.items === filteredCacheItems &&
+        state.search === filteredCacheSearch &&
+        state.usage === filteredCacheUsage
+      ) {
         return filteredCacheResult;
       }
       filteredCacheItems = state.items;
       filteredCacheSearch = state.search;
-      filteredCacheResult = filterAndRankItems(state.items, state.search);
+      filteredCacheUsage = state.usage;
+      filteredCacheResult = filterAndRankItems(state.items, state.search, state.usage);
       return filteredCacheResult;
     }
 
@@ -1891,7 +2018,8 @@
           fileInput.addEventListener('change', async (e) => {
             state.filePicking = false;
             notifyLock();
-            const file = e.target.files && e.target.files[0];
+            const target = /** @type {HTMLInputElement} */ (e.target);
+            const file = target.files && target.files[0];
             fileInput.value = '';
             if (!file) return;
             try {
@@ -1988,6 +2116,11 @@
           }
           runSafe(async () => {
             state.items = await store.removeItem(existing.id);
+            if (state.usage && Object.prototype.hasOwnProperty.call(state.usage, existing.id)) {
+              const nextUsage = Object.assign({}, state.usage);
+              delete nextUsage[existing.id];
+              state.usage = nextUsage;
+            }
             clearStaleSearch();
             returnToList({ toast: '已删除' });
           });
@@ -2301,6 +2434,22 @@
       resetRow.appendChild(resetBtn);
       protocolGroup.appendChild(resetRow);
 
+      const resetUsageRow = el('div', 'ql-boxed-row is-inline');
+      resetUsageRow.appendChild(
+        createRowHead('settings', '↺', '使用频率统计', '清除启动次数与最近使用记录，恢复默认搜索排序')
+      );
+      const resetUsageBtn = el('button', 'ql-btn is-sm', '重置使用频率统计');
+      resetUsageBtn.type = 'button';
+      resetUsageBtn.title = '清除所有快捷方式的启动次数与最近使用记录，恢复默认搜索排序';
+      resetUsageBtn.addEventListener('click', () => {
+        runSafe(async () => {
+          state.usage = await store.clearUsage();
+          showToast('已重置使用频率统计');
+        });
+      });
+      resetUsageRow.appendChild(resetUsageBtn);
+      protocolGroup.appendChild(resetUsageRow);
+
       // 4. 当前网站隐藏与黑名单管理
       if (currentHostname || (state.settings.hiddenHosts && state.settings.hiddenHosts.length > 0)) {
         const siteGroup = createGroup('站点显示控制');
@@ -2406,7 +2555,8 @@
       importInput.addEventListener('change', async (e) => {
         state.filePicking = false;
         notifyLock();
-        const file = e.target.files && e.target.files[0];
+        const target = /** @type {HTMLInputElement} */ (e.target);
+        const file = target.files && target.files[0];
         importInput.value = '';
         if (!file) return;
         if (typeof file.size === 'number' && file.size > MAX_REG_FILE_BYTES) {
@@ -2418,6 +2568,7 @@
           const loaded = await store.importFromJson(text);
           state.items = loaded.items;
           state.settings = loaded.settings;
+          state.usage = {};
           notifySettings();
           showToast(`已成功导入 ${loaded.items.length} 项配置`);
           render();
@@ -2508,7 +2659,7 @@
         checkbox.className = 'ql-reg-check';
         checkbox.checked = entry.selected;
         checkbox.addEventListener('change', (e) => {
-          entry.selected = e.target.checked;
+          entry.selected = /** @type {HTMLInputElement} */ (e.target).checked;
           updateSubmitLabel();
         });
 
@@ -2704,6 +2855,7 @@
         state.items = data.items;
         state.settings = data.settings;
         state.faviconGranted = Boolean(data.faviconGranted);
+        state.usage = data.usage || {};
         if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
           state.editingId = null;
         }
@@ -2744,6 +2896,7 @@
       const itemsChanged = Object.prototype.hasOwnProperty.call(data, 'items');
       const settingsChanged = Object.prototype.hasOwnProperty.call(data, 'settings');
       const faviconGrantedChanged = Object.prototype.hasOwnProperty.call(data, 'faviconGranted');
+      const usageChanged = Object.prototype.hasOwnProperty.call(data, 'usage');
       const prevLayout = state.settings && state.settings.layout;
       const prevTheme = state.settings && state.settings.theme;
       const prevAutoFavicon = Boolean(state.settings && state.settings.autoFavicon);
@@ -2759,15 +2912,19 @@
       if (faviconGrantedChanged) {
         state.faviconGranted = Boolean(data.faviconGranted);
       }
+      if (usageChanged) {
+        state.usage = data.usage || {};
+      }
       const layoutChanged = settingsChanged && state.settings.layout !== prevLayout;
       const themeChanged = settingsChanged && state.settings.theme !== prevTheme;
       const faviconDisplayChanged =
         (settingsChanged && Boolean(state.settings.autoFavicon) !== prevAutoFavicon) ||
         (faviconGrantedChanged && Boolean(state.faviconGranted) !== prevFaviconGranted);
+      const searchRankingChanged = usageChanged && state.search.trim().length > 0;
       if (themeChanged) {
         syncThemeButton(themeBtnRef);
       }
-      if (state.view === 'list' && (itemsChanged || layoutChanged || faviconDisplayChanged)) {
+      if (state.view === 'list' && (itemsChanged || layoutChanged || faviconDisplayChanged || searchRankingChanged)) {
         refreshListInPlace();
       } else if (state.view === 'settings' && (faviconDisplayChanged || themeChanged)) {
         render();
@@ -2801,6 +2958,7 @@
   global.QLDock.resolveAutoFaviconUrl = resolveAutoFaviconUrl;
   global.QLDock.resolveCurrentPageCapture = resolveCurrentPageCapture;
   global.QLDock.supportsOptionalFaviconSetting = supportsOptionalFaviconSetting;
+  global.QLDock.computeFrecencyBonus = computeFrecencyBonus;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
   global.QLDock.filterAndRankItems = filterAndRankItems;
   global.QLDock.FORM_DRAFT_STORAGE_PREFIX = FORM_DRAFT_STORAGE_PREFIX;
@@ -2812,6 +2970,7 @@
       resolveAutoFaviconUrl,
       resolveCurrentPageCapture,
       supportsOptionalFaviconSetting,
+      computeFrecencyBonus,
       scoreShortcutItem,
       filterAndRankItems,
       FORM_DRAFT_STORAGE_PREFIX,
