@@ -378,6 +378,8 @@
     return scored.map((entry) => entry.item);
   }
 
+  let panelInstanceCounter = 0;
+
   function mountPanel(container, options) {
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
@@ -386,6 +388,8 @@
     const protocol = global.QLDock.protocol;
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
+    const panelUid = 'ql-panel-' + (++panelInstanceCounter);
+    const listboxId = panelUid + '-listbox';
 
     let state = {
       items: [],
@@ -800,6 +804,7 @@
         backBtn.type = 'button';
         backBtn.title = '返回';
         backBtn.setAttribute('aria-label', '返回');
+        backBtn.setAttribute('data-focus-key', 'header-back');
         backBtn.addEventListener('click', () => {
           returnToList();
         });
@@ -807,6 +812,7 @@
       } else {
         const layoutBtn = el('button', 'ql-icon-btn');
         layoutBtn.type = 'button';
+        layoutBtn.setAttribute('data-focus-key', 'header-layout');
         syncLayoutButton(layoutBtn);
         layoutBtn.addEventListener('click', () => {
           runSafe(async () => {
@@ -826,6 +832,7 @@
           pinBtn.title = pinLabel;
           pinBtn.setAttribute('aria-label', pinLabel);
           pinBtn.setAttribute('aria-pressed', String(state.pinned));
+          pinBtn.setAttribute('data-focus-key', 'header-pin');
           pinBtn.addEventListener('click', () => {
             state.pinned = !state.pinned;
             render();
@@ -837,6 +844,7 @@
         settingsBtn.type = 'button';
         settingsBtn.title = '设置与备份';
         settingsBtn.setAttribute('aria-label', '设置与备份');
+        settingsBtn.setAttribute('data-focus-key', 'header-settings');
         settingsBtn.addEventListener('click', () => {
           state.view = 'settings';
           render();
@@ -847,6 +855,7 @@
         addBtn.type = 'button';
         addBtn.title = '新增快捷方式';
         addBtn.setAttribute('aria-label', '新增快捷方式');
+        addBtn.setAttribute('data-focus-key', 'header-add');
         addBtn.addEventListener('click', () => {
           state.view = 'form';
           state.editingId = null;
@@ -913,17 +922,33 @@
       });
     }
 
+    function syncComboboxState(activeOptionId, hasOptions) {
+      if (!searchInputRef) return;
+      searchInputRef.setAttribute('aria-expanded', hasOptions ? 'true' : 'false');
+      if (hasOptions && activeOptionId) {
+        searchInputRef.setAttribute('aria-activedescendant', activeOptionId);
+      } else if (typeof searchInputRef.removeAttribute === 'function') {
+        searchInputRef.removeAttribute('aria-activedescendant');
+      }
+    }
+
     function syncActiveItem(shouldScroll) {
-      if (!itemsHostRef) return;
+      if (!itemsHostRef) {
+        syncComboboxState('', false);
+        return;
+      }
       const nodes = itemsHostRef.querySelectorAll('.ql-row, .ql-card');
+      let activeOptionId = '';
       nodes.forEach((node, idx) => {
         const isActive = idx === state.activeIndex;
         node.classList.toggle('is-active', isActive);
         const launchBtn = node.querySelector('.ql-row-launch, .ql-card-launch');
         if (launchBtn) {
+          launchBtn.setAttribute('aria-selected', String(isActive));
           if (isActive) {
             launchBtn.setAttribute('aria-current', 'true');
-          } else {
+            activeOptionId = launchBtn.id || (typeof launchBtn.getAttribute === 'function' ? launchBtn.getAttribute('id') : '') || '';
+          } else if (typeof launchBtn.removeAttribute === 'function') {
             launchBtn.removeAttribute('aria-current');
           }
         }
@@ -931,6 +956,7 @@
           node.scrollIntoView({ block: 'nearest' });
         }
       });
+      syncComboboxState(activeOptionId, nodes.length > 0);
     }
 
     function computeNextActiveIndex(key, total, isGrid) {
@@ -972,6 +998,11 @@
         input.type = 'search';
         input.placeholder = '搜索名称或协议，按回车直接打开...';
         input.setAttribute('aria-label', '搜索快捷方式');
+        input.setAttribute('role', 'combobox');
+        input.setAttribute('aria-autocomplete', 'list');
+        input.setAttribute('aria-expanded', 'false');
+        input.setAttribute('aria-controls', listboxId);
+        input.setAttribute('data-focus-key', 'search-input');
         input.value = state.search;
         input.addEventListener('focus', () => {
           state.searchFocused = true;
@@ -1032,6 +1063,9 @@
 
     function renderShortcutItems(filtered, canDragSort, containerClass, prefix, buildLabelNode) {
       const wrapper = el('div', containerClass);
+      wrapper.id = listboxId;
+      wrapper.setAttribute('role', 'listbox');
+      wrapper.setAttribute('aria-label', '快捷方式列表');
       filtered.forEach((item, idx) => {
         const isActive = idx === state.activeIndex;
         const itemEl = el('div', prefix + (isActive ? ' is-active' : ''));
@@ -1039,6 +1073,9 @@
 
         const launchBtn = el('button', prefix + '-launch');
         launchBtn.type = 'button';
+        launchBtn.id = `${panelUid}-option-${idx}`;
+        launchBtn.setAttribute('role', 'option');
+        launchBtn.setAttribute('aria-selected', String(isActive));
         launchBtn.title = item.name + '\n' + item.url;
         if (isActive) launchBtn.setAttribute('aria-current', 'true');
         launchBtn.addEventListener('click', () => handleLaunch(item));
@@ -1069,6 +1106,7 @@
       host.textContent = '';
 
       if (state.items.length === 0) {
+        syncComboboxState('', false);
         const empty = el('div', 'ql-empty');
         empty.appendChild(el('div', 'ql-empty-title', '还没有快捷启动项'));
         empty.appendChild(
@@ -1115,6 +1153,7 @@
 
       if (filtered.length === 0) {
         state.activeIndex = -1;
+        syncComboboxState('', false);
         const empty = el('div', 'ql-empty');
         empty.appendChild(el('div', 'ql-empty-desc', '没有匹配的快捷方式'));
         host.appendChild(empty);
@@ -1144,6 +1183,7 @@
             : (item) => el('span', 'ql-card-name', item.name)
         )
       );
+      syncComboboxState(`${panelUid}-option-${state.activeIndex}`, true);
     }
 
     function renderFormView() {
@@ -1241,8 +1281,13 @@
 
       // 图标类型
       const iconField = el('div', 'ql-field');
-      iconField.appendChild(el('label', 'ql-label', '图标样式'));
+      const iconLabelId = `${panelUid}-form-icon-type-label`;
+      const iconLabel = el('label', 'ql-label', '图标样式');
+      iconLabel.id = iconLabelId;
+      iconField.appendChild(iconLabel);
       const seg = el('div', 'ql-seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-labelledby', iconLabelId);
       const iconDetailBox = el('div');
 
       const types = [
@@ -1324,6 +1369,7 @@
         const btn = el('button', 'ql-seg-btn' + (isSelected ? ' is-active' : ''), t.label);
         btn.type = 'button';
         btn.setAttribute('aria-pressed', String(isSelected));
+        btn.setAttribute('data-focus-key', `form-icon-type-${t.key}`);
         btn.addEventListener('click', () => {
           formState.iconType = t.key;
           Array.from(seg.children).forEach((c, idx) => {
@@ -1465,16 +1511,22 @@
       const body = el('div', 'ql-body');
       const wrap = el('div', 'ql-form');
 
-      function addSegField(labelText, optionsList, currentValue, onSelect, isTwo) {
+      function addSegField(groupKey, labelText, optionsList, currentValue, onSelect, isTwo) {
         const field = el('div', 'ql-field');
-        field.appendChild(el('label', 'ql-label', labelText));
+        const labelId = `${panelUid}-seg-${groupKey}-label`;
+        const labelEl = el('label', 'ql-label', labelText);
+        labelEl.id = labelId;
+        field.appendChild(labelEl);
         const seg = el('div', 'ql-seg' + (isTwo ? ' is-two' : ''));
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-labelledby', labelId);
         optionsList.forEach((opt) => {
           const isSelected = currentValue === opt.value;
           const btn = el('button', 'ql-seg-btn' + (isSelected ? ' is-active' : ''), opt.label);
           btn.type = 'button';
           if (opt.title) btn.title = opt.title;
           btn.setAttribute('aria-pressed', String(isSelected));
+          btn.setAttribute('data-focus-key', `seg-${groupKey}-${String(opt.value)}`);
           btn.addEventListener('click', () => {
             runSafe(() => onSelect(opt.value));
           });
@@ -1493,6 +1545,7 @@
       }
 
       addSegField(
+        'side',
         '边缘停靠位置（也可直接上下拖动拉手）',
         [
           { value: 'right', label: '靠右边缘' },
@@ -1504,6 +1557,7 @@
       );
 
       addSegField(
+        'hoverOpen',
         '边缘栏呼出方式',
         [
           { value: true, label: '悬停自动滑出' },
@@ -1515,6 +1569,7 @@
       );
 
       addSegField(
+        'theme',
         '主题外观',
         [
           { value: 'auto', label: '跟随系统' },
@@ -1529,6 +1584,7 @@
       if (supportsOptionalFaviconSetting()) {
         const autoFaviconActive = Boolean(state.settings.autoFavicon && state.faviconGranted);
         addSegField(
+          'autoFavicon',
           '自动显示网页图标',
           [
             { value: false, label: '关闭（首字徽章）' },
@@ -1589,6 +1645,7 @@
       }
 
       addSegField(
+        'launchMode',
         '自定义协议打开方式',
         [
           { value: 'direct', label: '原页直连（不开新页）' },
@@ -1627,6 +1684,7 @@
             isHiddenNow ? `在 ${currentHostname} 恢复显示` : `在 ${currentHostname} 隐藏边缘栏`
           );
           toggleSiteBtn.type = 'button';
+          toggleSiteBtn.setAttribute('data-focus-key', 'site-toggle-current');
           toggleSiteBtn.addEventListener('click', () => {
             runSafe(async () => {
               state.settings = await store.toggleHiddenHost(currentHostname);
@@ -1652,6 +1710,7 @@
             rmBtn.type = 'button';
             rmBtn.title = `取消隐藏 ${h}`;
             rmBtn.setAttribute('aria-label', `取消隐藏 ${h}`);
+            rmBtn.setAttribute('data-focus-key', `site-remove-${h}`);
             rmBtn.addEventListener('click', () => {
               runSafe(async () => {
                 state.settings = await store.toggleHiddenHost(h, false);
@@ -1783,6 +1842,7 @@
 
       const toggleAllBtn = el('button', 'ql-btn is-sm', '全选/反选');
       toggleAllBtn.type = 'button';
+      toggleAllBtn.setAttribute('data-focus-key', 'reg-toggle-all');
       toggleAllBtn.addEventListener('click', () => {
         const allSelected = draft.entries.every((x) => x.selected);
         draft.entries.forEach((x) => {
@@ -1921,9 +1981,61 @@
       return body;
     }
 
+    function getPanelActiveElement() {
+      const root = typeof panel.getRootNode === 'function' ? panel.getRootNode() : document;
+      const active = (root && root.activeElement) || (document && document.activeElement) || null;
+      if (!active || typeof panel.contains !== 'function') return null;
+      return panel.contains(active) ? active : null;
+    }
+
+    function captureFocusTarget() {
+      const active = getPanelActiveElement();
+      if (!active) return null;
+      const focusKey =
+        typeof active.getAttribute === 'function' ? active.getAttribute('data-focus-key') || '' : '';
+      const focusId =
+        active.id || (typeof active.getAttribute === 'function' ? active.getAttribute('id') || '' : '');
+      return { focusKey, focusId };
+    }
+
+    function findFocusableByAttr(attrName, attrValue) {
+      if (!attrValue) return null;
+      const walk = (node) => {
+        if (!node) return null;
+        const val =
+          attrName === 'id'
+            ? node.id || (typeof node.getAttribute === 'function' ? node.getAttribute('id') : null)
+            : typeof node.getAttribute === 'function'
+            ? node.getAttribute(attrName)
+            : null;
+        if (val === attrValue && !node.disabled) return node;
+        const children = node.children || [];
+        for (let i = 0; i < children.length; i++) {
+          const found = walk(children[i]);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(panel);
+    }
+
+    function restoreFocusTarget(target) {
+      if (!target) return;
+      const match =
+        findFocusableByAttr('data-focus-key', target.focusKey) ||
+        findFocusableByAttr('id', target.focusId);
+      if (match && typeof match.focus === 'function') {
+        match.focus();
+        return;
+      }
+      focusPrimary();
+    }
+
     function render() {
+      const focusTarget = captureFocusTarget();
       itemsHostRef = null;
       layoutBtnRef = null;
+      searchInputRef = null;
       panel.textContent = '';
       panel.appendChild(renderHeader());
       if (state.view === 'form') {
@@ -1935,6 +2047,7 @@
       } else {
         panel.appendChild(renderListView());
       }
+      restoreFocusTarget(focusTarget);
       notifyLock();
     }
 

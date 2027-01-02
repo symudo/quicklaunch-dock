@@ -14,8 +14,10 @@
   const retryBtn = document.getElementById('retryBtn');
   const markKnownBtn = document.getElementById('markKnownBtn');
   const pauseBtn = document.getElementById('pauseBtn');
+  const extendBtn = document.getElementById('extendBtn');
   const revokeKnownBtn = document.getElementById('revokeKnownBtn');
   const closeBtn = document.getElementById('closeBtn');
+  const cardEl = typeof document.querySelector === 'function' ? document.querySelector('.card') : null;
 
   const FIRST_USE_STATUS =
     '首次打开此协议：请在浏览器提示框中勾选“始终允许”并点击打开，完成后点击下方“已勾选，以后自动关”以启用后续自动关闭。';
@@ -67,12 +69,32 @@
 
   let autoCloseTimer = null;
   let paused = false;
+  let extendCount = 0;
+  const DEFAULT_AUTO_CLOSE_MS = 950;
+  const EXTEND_STEP_MS = 10000;
 
   function clearAutoClose() {
     if (autoCloseTimer) {
       clearTimeout(autoCloseTimer);
       autoCloseTimer = null;
     }
+  }
+
+  function focusIfPossible(node) {
+    if (node && typeof node.focus === 'function') {
+      node.focus();
+    }
+  }
+
+  function scheduleAutoClose(delayMs) {
+    clearAutoClose();
+    if (paused) return;
+    autoCloseTimer = setTimeout(() => {
+      autoCloseTimer = null;
+      if (!paused) {
+        closeAndReturn();
+      }
+    }, delayMs);
   }
 
   function triggerLaunch() {
@@ -114,30 +136,55 @@
       markKnownBtn.disabled = false;
       markKnownBtn.style.display = '';
       statusEl.textContent = FIRST_USE_STATUS;
+      focusIfPossible(markKnownBtn);
     });
   }
 
   if (isKnown) {
-    // 已授权过的协议：拉起后自动关闭并切回原网页，回来不再残留中转页
+    // 已授权过的协议：拉起后自动关闭并切回原网页；若用户交互则立即暂停，并支持关闭或延长倒计时
     statusEl.textContent = '已拉起目标应用，即将自动关闭并返回原网页...';
     pauseBtn.style.display = '';
+    if (extendBtn) {
+      extendBtn.style.display = '';
+      extendBtn.addEventListener('click', () => {
+        paused = false;
+        extendCount += 1;
+        const nextDelay = extendCount * EXTEND_STEP_MS;
+        statusEl.textContent = `已延长自动关闭，将在 ${Math.round(nextDelay / 1000)} 秒后自动关闭并返回原网页。`;
+        scheduleAutoClose(nextDelay);
+      });
+    }
+
+    const pauseOnInteraction = () => {
+      if (paused || !autoCloseTimer) return;
+      clearAutoClose();
+      statusEl.textContent =
+        '检测到键盘或指针交互，已暂停自动关闭。可点击“暂停关闭”停用倒计时，或点击“延长 10 秒”继续倒计时。';
+    };
+
+    if (cardEl && typeof cardEl.addEventListener === 'function') {
+      cardEl.addEventListener('focusin', pauseOnInteraction);
+      cardEl.addEventListener('keydown', pauseOnInteraction);
+      cardEl.addEventListener('pointerenter', pauseOnInteraction);
+    }
+
     pauseBtn.addEventListener('click', () => {
       paused = true;
       clearAutoClose();
       pauseBtn.style.display = 'none';
+      if (extendBtn) {
+        extendBtn.style.display = 'none';
+      }
       if (revokeKnownBtn) {
         revokeKnownBtn.disabled = false;
         revokeKnownBtn.style.display = '';
+        focusIfPossible(revokeKnownBtn);
       }
       statusEl.textContent =
         '已暂停自动关闭。如果浏览器弹出了确认框，请勾选“始终允许”；如需恢复首次授权引导，可点击下方“重置此协议授权”。';
     });
 
-    autoCloseTimer = setTimeout(() => {
-      if (!paused) {
-        closeAndReturn();
-      }
-    }, 950);
+    scheduleAutoClose(DEFAULT_AUTO_CLOSE_MS);
   } else {
     // 首次使用此协议：由用户显式确认已勾选“始终允许”，避免切走标签页时误判已授权
     statusEl.textContent = FIRST_USE_STATUS;
