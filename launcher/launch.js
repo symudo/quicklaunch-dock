@@ -50,6 +50,29 @@
 
   const protocol = window.QLDock && window.QLDock.protocol;
   const store = window.QLDock && window.QLDock.store;
+
+  function applyTheme(theme) {
+    if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
+      document.documentElement.setAttribute('data-theme', theme === 'light' || theme === 'dark' ? theme : 'auto');
+    }
+  }
+
+  if (store && typeof store.loadSettings === 'function') {
+    store
+      .loadSettings()
+      .then((settings) => {
+        applyTheme(settings && settings.theme);
+      })
+      .catch(() => {
+        applyTheme('auto');
+      });
+  }
+  if (store && typeof store.onSettingsChange === 'function') {
+    store.onSettingsChange((settings) => {
+      applyTheme(settings && settings.theme);
+    });
+  }
+
   const check = protocol ? protocol.validateUrl(rawUrl) : { valid: false, reason: '校验模块未加载' };
 
   if (!check.valid || check.kind !== 'custom') {

@@ -14,15 +14,21 @@
     body.is-tab-page {
       min-height: 100vh;
       overflow: auto;
-      background: #f1f5f9;
+      background: #ebebed;
+      color-scheme: light;
+    }
+    body.is-tab-page[data-theme="auto"] {
+      color-scheme: light dark;
     }
     @media (prefers-color-scheme: dark) {
       body.is-tab-page[data-theme="auto"] {
-        background: #0f111a;
+        background: #18181b;
+        color-scheme: dark;
       }
     }
     body.is-tab-page[data-theme="dark"] {
-      background: #0f111a;
+      background: #18181b;
+      color-scheme: dark;
     }
   </style>
 </head>

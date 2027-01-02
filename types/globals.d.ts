@@ -153,13 +153,27 @@ interface QLDockFaviconOptions {
   granted?: boolean;
 }
 
+interface QLDockFormDraft {
+  name?: string;
+  url?: string;
+  iconType?: QLDockIconType | string;
+  iconDraft?: {
+    emoji?: string;
+    image?: string;
+  };
+  createdAt?: number;
+}
+
 interface QLDockPanelOptions {
   mode?: 'dock' | 'popup' | 'tab';
   initialView?: string;
+  initialEditingId?: string | null;
+  initialFormDraft?: QLDockFormDraft | null;
   currentHostname?: string;
   onLockChange?: (locked: boolean) => void;
   onSettingsChange?: (settings: QLDockSettings) => void;
   onReady?: () => void;
+  onRender?: () => void;
   onLaunched?: (item: QLDockItem) => void;
 }
 
@@ -183,12 +197,11 @@ interface QLDockNamespace {
     runtime?: QLDockRuntimeLike | null,
     options?: QLDockFaviconOptions
   ) => string | null;
-  supportsOptionalFaviconSetting?: (
-    runtime?: QLDockRuntimeLike | null,
-    permissionsApi?: QLDockPermissionsLike | null
-  ) => boolean;
+  supportsOptionalFaviconSetting?: (runtime?: QLDockRuntimeLike | null) => boolean;
   scoreShortcutItem?: (item: QLDockItem, query: string) => number;
   filterAndRankItems?: (items: QLDockItem[], query: string) => QLDockItem[];
+  FORM_DRAFT_STORAGE_PREFIX?: string;
+  FORM_DRAFT_TTL_MS?: number;
 }
 
 interface QLDockBrowserNamespace {
