@@ -3885,3 +3885,256 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   dockSettingsApi.destroy();
   dockApi.destroy();
 });
+
+test('panel.js & popup.js：Popup 编辑态点击上传图转独立标签页保留 editingId 与表单草稿并原地更新不重复', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+
+  function createMockLocalStorage() {
+    const map = new Map();
+    return {
+      get length() {
+        return map.size;
+      },
+      key(index) {
+        return Array.from(map.keys())[index] ?? null;
+      },
+      getItem(k) {
+        return map.has(k) ? map.get(k) : null;
+      },
+      setItem(k, v) {
+        map.set(String(k), String(v));
+      },
+      removeItem(k) {
+        map.delete(String(k));
+      },
+      _map: map
+    };
+  }
+
+  function createPopupSandbox({ search = '', localStorage = null } = {}) {
+    const { doc, win } = createMiniDom();
+    doc.head = doc.createElement('head');
+    const appEl = doc.createElement('div');
+    appEl.id = 'app';
+    doc.body.appendChild(appEl);
+    doc.getElementById = (id) => (id === 'app' ? appEl : null);
+    win.location = { hostname: 'mock-ext-id', search };
+    if (localStorage) {
+      win.localStorage = localStorage;
+    }
+
+    const ctx = {
+      chrome: mockChrome,
+      document: doc,
+      window: win,
+      localStorage: localStorage || undefined,
+      URL,
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      Set,
+      Array,
+      Object,
+      Number,
+      Math,
+      Date,
+      JSON,
+      Promise,
+      Error,
+      console
+    };
+    ctx.globalThis = ctx;
+    ctx.self = ctx;
+    ctx.top = ctx;
+
+    for (const rel of [
+      'shared/protocol.js',
+      'shared/reg-parser.js',
+      'shared/store.js',
+      'shared/styles.js',
+      'shared/panel.js'
+    ]) {
+      vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+    }
+    win.QLDock = ctx.QLDock;
+    return { ctx, doc, win, appEl };
+  }
+
+  const sharedLocalStorage = createMockLocalStorage();
+  // 预置一个已过期草稿键，验证写入新草稿时自动清理
+  sharedLocalStorage.setItem(
+    'qldock_form_draft_v1_stale',
+    JSON.stringify({ createdAt: Date.now() - 20 * 60 * 1000, name: 'Stale' })
+  );
+
+  // 1. 在 Popup 模式下初始化两条快捷方式
+  const popupEnv = createPopupSandbox({ search: '', localStorage: sharedLocalStorage });
+  await popupEnv.ctx.QLDock.store.addItemsBatch([
+    { name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' },
+    { name: 'Obsidian', url: 'obsidian://', iconType: 'auto' }
+  ]);
+  const initialItems = (await popupEnv.ctx.QLDock.store.loadAll()).items;
+  const targetItem = initialItems.find((it) => it.name === 'VS Code');
+  assert.ok(targetItem);
+
+  const popupApi = popupEnv.ctx.QLDock.mountPanel(popupEnv.appEl, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 进入编辑态并修改未保存字段、切换图片图标并点击「上传图」
+  const cards = popupEnv.appEl.querySelectorAll('.ql-card');
+  const vscodeCard = cards.find((c) => c.textContent.includes('VS Code'));
+  assert.ok(vscodeCard);
+  vscodeCard.querySelector('.ql-card-edit').click();
+
+  const popupInputs = popupEnv.appEl.querySelectorAll('.ql-input');
+  popupInputs[0].value = 'VS Code Insiders';
+  popupInputs[0].dispatchEvent({ type: 'input', bubbles: true });
+  popupInputs[1].value = 'vscode-insiders://open';
+  popupInputs[1].dispatchEvent({ type: 'input', bubbles: true });
+
+  // 在切换到图片图标前输入 Emoji 草稿以验证 iconDraft.emoji 一并保留
+  const popupEmojiInput = popupEnv.appEl
+    .querySelectorAll('.ql-input')
+    .find((el) => el.placeholder && el.placeholder.includes('Emoji'));
+  assert.ok(popupEmojiInput);
+  popupEmojiInput.value = '🚀';
+  popupEmojiInput.dispatchEvent({ type: 'input', bubbles: true });
+
+  const imageSegBtn = popupEnv.appEl
+    .querySelectorAll('.ql-seg-btn')
+    .find((b) => b.textContent === '图片图标');
+  imageSegBtn.click();
+
+  const popupImgInput = popupEnv.appEl.querySelector('.ql-upload-row').querySelector('input');
+  popupImgInput.value = 'https://example.com/draft.png';
+  popupImgInput.dispatchEvent({ type: 'input', bubbles: true });
+
+  const uploadBtn = popupEnv.appEl
+    .querySelectorAll('.ql-btn')
+    .find((b) => b.textContent === '上传图');
+  assert.ok(uploadBtn);
+  uploadBtn.click();
+
+  // 断言：过期草稿已清理，新标签页 URL 携带 edit 与 draft 参数
+  assert.equal(sharedLocalStorage.getItem('qldock_form_draft_v1_stale'), null);
+  assert.equal(createdTabs.length, 1);
+  const tabUrl = new URL(createdTabs[0].url);
+  assert.equal(tabUrl.searchParams.get('tab'), '1');
+  assert.equal(tabUrl.searchParams.get('view'), 'form');
+  assert.equal(tabUrl.searchParams.get('edit'), targetItem.id);
+  const draftId = tabUrl.searchParams.get('draft');
+  assert.ok(draftId);
+  assert.ok(sharedLocalStorage.getItem('qldock_form_draft_v1_' + draftId));
+
+  // 2. 在独立标签页中运行 popup/popup.js，验证消费并清除一次性草稿、恢复编辑态与未保存字段
+  const tabEnv = createPopupSandbox({ search: tabUrl.search, localStorage: sharedLocalStorage });
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'popup/popup.js'), 'utf8'), tabEnv.ctx, {
+    filename: 'popup/popup.js'
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 一次性草稿已被立即移除
+  assert.equal(sharedLocalStorage.getItem('qldock_form_draft_v1_' + draftId), null);
+
+  // 标题应为「编辑快捷方式」而非「新增快捷方式」
+  const headerBrand = tabEnv.appEl.querySelector('.ql-brand');
+  assert.ok(headerBrand.textContent.includes('编辑快捷方式'));
+
+  const tabInputs = tabEnv.appEl.querySelectorAll('.ql-input');
+  assert.equal(tabInputs[0].value, 'VS Code Insiders');
+  assert.equal(tabInputs[1].value, 'vscode-insiders://open');
+
+  const tabActiveSeg = tabEnv.appEl.querySelector('.ql-seg-btn.is-active');
+  assert.equal(tabActiveSeg.textContent, '图片图标');
+  const tabImgInput = tabEnv.appEl.querySelector('.ql-upload-row').querySelector('input');
+  assert.equal(tabImgInput.value, 'https://example.com/draft.png');
+
+  // 切到 Emoji 确认 iconDraft.emoji 保留，再切回图片图标修改并保存
+  tabEnv.appEl
+    .querySelectorAll('.ql-seg-btn')
+    .find((b) => b.textContent === 'Emoji')
+    .click();
+  const tabEmojiInput = tabEnv.appEl
+    .querySelectorAll('.ql-input')
+    .find((el) => el.placeholder && el.placeholder.includes('Emoji'));
+  assert.equal(tabEmojiInput.value, '🚀');
+
+  tabEnv.appEl
+    .querySelectorAll('.ql-seg-btn')
+    .find((b) => b.textContent === '图片图标')
+    .click();
+  const tabImgInput2 = tabEnv.appEl.querySelector('.ql-upload-row').querySelector('input');
+  tabImgInput2.value = 'https://example.com/final.png';
+  tabImgInput2.dispatchEvent({ type: 'input', bubbles: true });
+
+  const formEl = tabEnv.appEl.querySelector('.ql-form');
+  formEl.dispatchEvent({ type: 'submit', bubbles: true });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 保存后原地更新原快捷方式，不产生重复项
+  const afterSave = (await tabEnv.ctx.QLDock.store.loadAll()).items;
+  assert.equal(afterSave.length, 2);
+  const updated = afterSave.find((it) => it.id === targetItem.id);
+  assert.ok(updated);
+  assert.equal(updated.name, 'VS Code Insiders');
+  assert.equal(updated.url, 'vscode-insiders://open');
+  assert.equal(updated.iconType, 'image');
+  assert.equal(updated.iconValue, 'https://example.com/final.png');
+
+  // 再次打开新增表单应为干净初始状态（草稿仅消费一次）
+  tabEnv.appEl.querySelector('.ql-icon-btn.is-primary').click();
+  const cleanBrand = tabEnv.appEl.querySelector('.ql-brand');
+  assert.ok(cleanBrand.textContent.includes('新增快捷方式'));
+  const cleanInputs = tabEnv.appEl.querySelectorAll('.ql-input');
+  assert.equal(cleanInputs[0].value, '');
+  assert.equal(cleanInputs[1].value, '');
+  assert.equal(tabEnv.appEl.querySelector('.ql-seg-btn.is-active').textContent, '首字徽章');
+
+  // 3. 兜底测试：localStorage 为空或抛错时，edit 参数仍恢复编辑态并更新原项
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    }
+  };
+  const fallbackEnv = createPopupSandbox({
+    search: `?tab=1&view=form&edit=${encodeURIComponent(targetItem.id)}&draft=missing_key`,
+    localStorage: throwingStorage
+  });
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'popup/popup.js'), 'utf8'), fallbackEnv.ctx, {
+    filename: 'popup/popup.js'
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.ok(fallbackEnv.appEl.querySelector('.ql-brand').textContent.includes('编辑快捷方式'));
+  const fbInputs = fallbackEnv.appEl.querySelectorAll('.ql-input');
+  assert.equal(fbInputs[0].value, 'VS Code Insiders');
+  fbInputs[0].value = 'VS Code Final';
+  fbInputs[0].dispatchEvent({ type: 'input', bubbles: true });
+  fallbackEnv.appEl.querySelector('.ql-form').dispatchEvent({ type: 'submit', bubbles: true });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const afterFallbackSave = (await fallbackEnv.ctx.QLDock.store.loadAll()).items;
+  assert.equal(afterFallbackSave.length, 2);
+  assert.equal(afterFallbackSave.find((it) => it.id === targetItem.id).name, 'VS Code Final');
+
+  // 4. 兜底测试：编辑目标在标签页加载前已被删除时，init 校验后清空 editingId，标题回退为新增态
+  await fallbackEnv.ctx.QLDock.store.removeItem(targetItem.id);
+  const deletedEnv = createPopupSandbox({
+    search: `?tab=1&view=form&edit=${encodeURIComponent(targetItem.id)}`,
+    localStorage: createMockLocalStorage()
+  });
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'popup/popup.js'), 'utf8'), deletedEnv.ctx, {
+    filename: 'popup/popup.js'
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.ok(deletedEnv.appEl.querySelector('.ql-brand').textContent.includes('新增快捷方式'));
+  assert.equal(deletedEnv.appEl.querySelector('.ql-btn.is-danger'), null);
+
+  popupApi.destroy();
+});
+

@@ -2,6 +2,80 @@
   'use strict';
 
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
+  const FORM_DRAFT_STORAGE_PREFIX = 'qldock_form_draft_v1_';
+  const FORM_DRAFT_TTL_MS = 10 * 60 * 1000;
+
+  function normalizeFormDraft(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const iconType =
+      raw.iconType === 'emoji' || raw.iconType === 'image' || raw.iconType === 'auto'
+        ? raw.iconType
+        : 'auto';
+    const rawIconDraft = raw.iconDraft && typeof raw.iconDraft === 'object' ? raw.iconDraft : {};
+    return {
+      name: typeof raw.name === 'string' ? raw.name : '',
+      url: typeof raw.url === 'string' ? raw.url : '',
+      iconType,
+      iconDraft: {
+        emoji: typeof rawIconDraft.emoji === 'string' ? rawIconDraft.emoji : '',
+        image: typeof rawIconDraft.image === 'string' ? rawIconDraft.image : ''
+      }
+    };
+  }
+
+  function pruneExpiredFormDrafts(storage, now) {
+    if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') return;
+    const current = typeof now === 'number' ? now : Date.now();
+    const expiredKeys = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (typeof key !== 'string' || !key.startsWith(FORM_DRAFT_STORAGE_PREFIX)) continue;
+      let isExpired = false;
+      try {
+        const parsed = JSON.parse(storage.getItem(key));
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          typeof parsed.createdAt !== 'number' ||
+          !Number.isFinite(parsed.createdAt) ||
+          current - parsed.createdAt > FORM_DRAFT_TTL_MS
+        ) {
+          isExpired = true;
+        }
+      } catch (_) {
+        isExpired = true;
+      }
+      if (isExpired) {
+        expiredKeys.push(key);
+      }
+    }
+    for (let i = 0; i < expiredKeys.length; i++) {
+      try {
+        storage.removeItem(expiredKeys[i]);
+      } catch (_) {
+        // 忽略单个键清理异常
+      }
+    }
+  }
+
+  function saveFormDraftToStorage(draft) {
+    const normalized = normalizeFormDraft(draft);
+    if (!normalized) return null;
+    try {
+      const storage = global.localStorage;
+      if (!storage || typeof storage.setItem !== 'function') return null;
+      const now = Date.now();
+      pruneExpiredFormDrafts(storage, now);
+      const draftId = now.toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+      storage.setItem(
+        FORM_DRAFT_STORAGE_PREFIX + draftId,
+        JSON.stringify(Object.assign({ createdAt: now }, normalized))
+      );
+      return draftId;
+    } catch (_) {
+      return null;
+    }
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -387,12 +461,24 @@
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
 
+    const initialView =
+      opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list';
+    const initialEditingId =
+      initialView === 'form' &&
+      typeof opts.initialEditingId === 'string' &&
+      opts.initialEditingId.trim()
+        ? opts.initialEditingId.trim()
+        : null;
+    const initialFormDraft =
+      initialView === 'form' ? normalizeFormDraft(opts.initialFormDraft) : null;
+
     let state = {
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       faviconGranted: false,
-      view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
-      editingId: null,
+      view: initialView,
+      editingId: initialEditingId,
+      formDraft: initialFormDraft,
       confirmDelete: false,
       search: '',
       activeIndex: 0,
@@ -597,21 +683,32 @@
       });
     }
 
-    function openInTabForFileAction(targetView) {
+    function openInTabForFileAction(targetView, handoff) {
       if (global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL) {
-        const url =
-          global.chrome.runtime.getURL('popup/popup.html') +
-          '?tab=1&view=' +
-          encodeURIComponent(targetView || 'settings');
+        const params = new URLSearchParams();
+        params.set('tab', '1');
+        params.set('view', targetView || 'settings');
+        if (handoff && typeof handoff === 'object') {
+          if (typeof handoff.editingId === 'string' && handoff.editingId.trim()) {
+            params.set('edit', handoff.editingId.trim());
+          }
+          if (handoff.draft && typeof handoff.draft === 'object') {
+            const draftId = saveFormDraftToStorage(handoff.draft);
+            if (draftId) {
+              params.set('draft', draftId);
+            }
+          }
+        }
+        const url = global.chrome.runtime.getURL('popup/popup.html') + '?' + params.toString();
         global.chrome.tabs.create({ url, active: true });
         return true;
       }
       return false;
     }
 
-    function triggerFilePicker(inputEl, targetView) {
+    function triggerFilePicker(inputEl, targetView, handoff) {
       if (mode === 'popup') {
-        if (openInTabForFileAction(targetView)) {
+        if (openInTabForFileAction(targetView, handoff)) {
           return;
         }
       }
@@ -695,6 +792,7 @@
       const cfg = options || {};
       state.view = 'list';
       state.editingId = null;
+      state.formDraft = null;
       state.confirmDelete = false;
       state.regDraft = null;
       if (cfg.resetActiveIndex) {
@@ -1150,17 +1248,27 @@
       const existing = state.editingId
         ? state.items.find((x) => x.id === state.editingId)
         : null;
+      const draft = state.formDraft;
+      state.formDraft = null;
 
       let formState = {
-        name: existing ? existing.name : '',
-        url: existing ? existing.url : '',
-        iconType: existing ? existing.iconType : 'auto'
+        name: draft ? draft.name : existing ? existing.name : '',
+        url: draft ? draft.url : existing ? existing.url : '',
+        iconType: draft ? draft.iconType : existing ? existing.iconType : 'auto'
       };
 
       // 按图标类型隔离草稿值，避免切换 Emoji / 图片图标时互相污染
       const iconDraft = {
-        emoji: existing && existing.iconType === 'emoji' ? existing.iconValue : '',
-        image: existing && existing.iconType === 'image' ? existing.iconValue : ''
+        emoji: draft
+          ? draft.iconDraft.emoji
+          : existing && existing.iconType === 'emoji'
+          ? existing.iconValue
+          : '',
+        image: draft
+          ? draft.iconDraft.image
+          : existing && existing.iconType === 'image'
+          ? existing.iconValue
+          : ''
       };
 
       const body = el('div', 'ql-body');
@@ -1309,7 +1417,18 @@
           uploadBtn.type = 'button';
           uploadBtn.title = mode === 'popup' ? '将在新标签页打开以便选择本地图片' : '选择本地图片并自动压缩';
           uploadBtn.addEventListener('click', () => {
-            triggerFilePicker(fileInput, 'form');
+            triggerFilePicker(fileInput, 'form', {
+              editingId: state.editingId,
+              draft: {
+                name: formState.name,
+                url: formState.url,
+                iconType: formState.iconType,
+                iconDraft: {
+                  emoji: iconDraft.emoji,
+                  image: iconDraft.image
+                }
+              }
+            });
           });
 
           row.appendChild(imgInput);
@@ -1995,6 +2114,9 @@
         state.items = data.items;
         state.settings = data.settings;
         state.faviconGranted = Boolean(data.faviconGranted);
+        if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
+          state.editingId = null;
+        }
         if (supportsOptionalFaviconSetting()) {
           const liveGranted = await queryFaviconPermission();
           state.faviconGranted = liveGranted;
@@ -2015,6 +2137,9 @@
           setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
         }
       } catch (err) {
+        if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
+          state.editingId = null;
+        }
         render();
         if (typeof opts.onReady === 'function') {
           opts.onReady();
@@ -2079,6 +2204,8 @@
   global.QLDock.supportsOptionalFaviconSetting = supportsOptionalFaviconSetting;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
   global.QLDock.filterAndRankItems = filterAndRankItems;
+  global.QLDock.FORM_DRAFT_STORAGE_PREFIX = FORM_DRAFT_STORAGE_PREFIX;
+  global.QLDock.FORM_DRAFT_TTL_MS = FORM_DRAFT_TTL_MS;
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -2086,7 +2213,9 @@
       resolveAutoFaviconUrl,
       supportsOptionalFaviconSetting,
       scoreShortcutItem,
-      filterAndRankItems
+      filterAndRankItems,
+      FORM_DRAFT_STORAGE_PREFIX,
+      FORM_DRAFT_TTL_MS
     };
   }
 })(globalThis);
