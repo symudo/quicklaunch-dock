@@ -2228,15 +2228,27 @@ function createMiniDom() {
   const winListeners = new Map();
   const rootEl = new MiniElement('html');
   const headEl = new MiniElement('head');
+  const bodyEl = new MiniElement('body');
+  rootEl.appendChild(headEl);
+  rootEl.appendChild(bodyEl);
+
+  const findById = (node, id) => {
+    if (node.id === id) return node;
+    for (const child of node.children) {
+      const hit = findById(child, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
 
   const doc = {
     documentElement: rootEl,
     head: headEl,
-    body: rootEl,
+    body: bodyEl,
     fullscreenElement: null,
     createElement: (tag) => new MiniElement(tag),
     createDocumentFragment: () => new MiniElement('#fragment'),
-    getElementById: (id) => rootEl.children.find((c) => c.id === id) || null,
+    getElementById: (id) => findById(rootEl, id),
     addEventListener(type, fn) {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
@@ -2676,7 +2688,7 @@ test('content/dock.js 直接点击快捷方式按钮后在未固定模式下自�
 
   const pinBtn = harness.drawer
     .querySelectorAll('.ql-icon-btn')
-    .find((btn) => btn.getAttribute('aria-pressed') !== null);
+    .find((btn) => btn.getAttribute('aria-label') === '固定展开面板');
   assert.ok(pinBtn);
   pinBtn.click();
   await harness.settle();
@@ -2696,7 +2708,7 @@ test('content/dock.js 直接点击快捷方式按钮后在未固定模式下自�
   // 取消固定，验证异步 openLink 期间焦点转移到其他控件时不会误失焦新焦点目标
   const unpinBtn = harness.drawer
     .querySelectorAll('.ql-icon-btn')
-    .find((btn) => btn.getAttribute('aria-pressed') === 'true');
+    .find((btn) => btn.getAttribute('aria-label') === '取消固定面板');
   assert.ok(unpinBtn);
   unpinBtn.click();
   await harness.settle();
