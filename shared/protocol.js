@@ -28,6 +28,10 @@
     ['#ef4444', '#dc2626']
   ];
 
+  /**
+   * @param {unknown} rawUrl
+   * @returns {QLDockUrlValidationResult}
+   */
   function validateUrl(rawUrl) {
     if (typeof rawUrl !== 'string') {
       return { valid: false, reason: '链接不能为空' };
@@ -98,6 +102,10 @@
     };
   }
 
+  /**
+   * @param {unknown} rawUrl
+   * @returns {boolean}
+   */
   function validateImageUrl(rawUrl) {
     if (typeof rawUrl !== 'string') return false;
     const trimmed = rawUrl.trim();
@@ -113,6 +121,11 @@
     }
   }
 
+  /**
+   * @param {unknown} text
+   * @param {number} [count]
+   * @returns {string}
+   */
   function takeGraphemes(text, count) {
     if (typeof text !== 'string' || !text) return '';
     const limit = Math.max(1, count || 1);
@@ -128,6 +141,11 @@
     return Array.from(text).slice(0, limit).join('');
   }
 
+  /**
+   * @param {string} [name]
+   * @param {string} [url]
+   * @returns {QLDockBadgeInfo}
+   */
   function getBadgeInfo(name, url) {
     const labelSource = (name || url || '?').trim();
     const firstChar = takeGraphemes(labelSource, 1) || '?';
@@ -144,6 +162,7 @@
     };
   }
 
+  /** @type {QLDockProtocolApi} */
   const api = {
     validateUrl,
     validateImageUrl,

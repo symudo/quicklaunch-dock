@@ -6,6 +6,7 @@
   const STORAGE_KEY_KNOWN_SCHEMES = 'qldock_known_schemes_v1';
   const STORAGE_KEY_FAVICON_GRANTED = 'qldock_favicon_granted_v1';
 
+  /** @type {QLDockSettings} */
   const DEFAULT_SETTINGS = {
     side: 'right',        // 'right' | 'left'
     topPercent: 42,       // 8 ~ 88
@@ -17,6 +18,7 @@
     hiddenHosts: []       // 在指定域名隐藏网页边缘拉手
   };
 
+  /** @type {QLDockItemInput[]} */
   const SAMPLE_ITEMS = [
     {
       name: 'VS Code',
@@ -52,15 +54,20 @@
     return 'ql_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
   }
 
+  /**
+   * @param {unknown} raw
+   * @returns {QLDockItem | null}
+   */
   function normalizeItem(raw) {
     if (!raw || typeof raw !== 'object') return null;
+    const src = /** @type {Record<string, any>} */ (raw);
     const protocol = getProtocolHelper();
-    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
-    const urlCheck = protocol.validateUrl(raw.url);
+    const name = typeof src.name === 'string' ? src.name.trim() : '';
+    const urlCheck = protocol.validateUrl(src.url);
     if (!name || !urlCheck.valid) return null;
 
-    let iconType = raw.iconType;
-    let iconValue = typeof raw.iconValue === 'string' ? raw.iconValue.trim() : '';
+    let iconType = src.iconType;
+    let iconValue = typeof src.iconValue === 'string' ? src.iconValue.trim() : '';
 
     if (iconType === 'emoji') {
       if (!iconValue) {
@@ -79,7 +86,7 @@
     }
 
     return {
-      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : createId(),
+      id: typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createId(),
       name: name.slice(0, 40),
       url: urlCheck.url,
       iconType,
@@ -92,8 +99,12 @@
     return host.trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#]/)[0];
   }
 
+  /**
+   * @param {unknown} raw
+   * @returns {QLDockSettings}
+   */
   function normalizeSettings(raw) {
-    const src = raw && typeof raw === 'object' ? raw : {};
+    const src = /** @type {Record<string, any>} */ (raw && typeof raw === 'object' ? raw : {});
     const topNum = Number(src.topPercent);
     const topPercent = Number.isFinite(topNum) ? Math.max(8, Math.min(88, Math.round(topNum))) : DEFAULT_SETTINGS.topPercent;
     const seenHosts = new Set();
@@ -119,6 +130,11 @@
     };
   }
 
+  /**
+   * @param {QLDockSettings | null | undefined} settings
+   * @param {string} hostname
+   * @returns {boolean}
+   */
   function isHostHidden(settings, hostname) {
     const clean = normalizeHost(hostname);
     if (!clean || !settings || !Array.isArray(settings.hiddenHosts)) return false;
@@ -214,14 +230,24 @@
     });
   }
 
+  /** @type {Promise<any>} */
   let writeQueue = Promise.resolve();
 
+  /**
+   * @template T
+   * @param {() => Promise<T>} task
+   * @returns {Promise<T>}
+   */
   function enqueueWrite(task) {
     const run = writeQueue.then(task, task);
     writeQueue = run.catch(() => {});
     return run;
   }
 
+  /**
+   * @param {Partial<QLDockSettings>} partial
+   * @returns {Promise<QLDockSettings>}
+   */
   function saveSettings(partial) {
     return enqueueWrite(async () => {
       const current = await loadSettings();
@@ -231,6 +257,10 @@
     });
   }
 
+  /**
+   * @param {QLDockItemInput} rawItem
+   * @returns {Promise<{ item: QLDockItem, items: QLDockItem[] }>}
+   */
   function addItem(rawItem) {
     return enqueueWrite(async () => {
       const item = normalizeItem(Object.assign({}, rawItem, { id: createId() }));
@@ -244,6 +274,10 @@
     });
   }
 
+  /**
+   * @param {QLDockItemInput[]} rawItems
+   * @returns {Promise<{ added: QLDockItem[], items: QLDockItem[] }>}
+   */
   function addItemsBatch(rawItems) {
     return enqueueWrite(async () => {
       const normalized = (Array.isArray(rawItems) ? rawItems : [])
@@ -259,6 +293,11 @@
     });
   }
 
+  /**
+   * @param {string} id
+   * @param {QLDockItemInput} patch
+   * @returns {Promise<{ item: QLDockItem, items: QLDockItem[] }>}
+   */
   function updateItem(id, patch) {
     return enqueueWrite(async () => {
       const items = await loadItems();
@@ -490,6 +529,10 @@
     };
   }
 
+  /**
+   * @param {Pick<QLDockItem, 'name' | 'url'>} item
+   * @returns {Promise<QLDockOpenLinkResponse>}
+   */
   function openLink(item) {
     return new Promise((resolve, reject) => {
       try {
@@ -522,6 +565,7 @@
     });
   }
 
+  /** @type {QLDockStoreApi} */
   const api = {
     STORAGE_KEY_ITEMS,
     STORAGE_KEY_SETTINGS,

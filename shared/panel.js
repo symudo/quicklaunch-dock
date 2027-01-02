@@ -197,7 +197,7 @@
           ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
           resolve(canvas.toDataURL('image/png'));
         };
-        img.src = reader.result;
+        img.src = typeof reader.result === 'string' ? reader.result : '';
       };
       reader.readAsDataURL(file);
     });
@@ -223,6 +223,10 @@
     }
   }
 
+  /**
+   * @param {QLDockPermissionsLike | null} [permissionsApi]
+   * @returns {boolean}
+   */
   function hasDirectFaviconPermissionApi(permissionsApi) {
     const perms =
       permissionsApi !== undefined
@@ -235,6 +239,10 @@
     );
   }
 
+  /**
+   * @param {QLDockRuntimeLike | null} [runtime]
+   * @returns {boolean}
+   */
   function supportsOptionalFaviconSetting(runtime) {
     const rt =
       runtime !== undefined
@@ -243,6 +251,13 @@
     return getFaviconManifestCapability(rt).optional;
   }
 
+  /**
+   * @param {string} rawUrl
+   * @param {QLDockProtocolApi} protocol
+   * @param {QLDockRuntimeLike | null} [runtime]
+   * @param {QLDockFaviconOptions} [options]
+   * @returns {string | null}
+   */
   function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
     if (!protocol || typeof protocol.validateUrl !== 'function') {
       return null;
@@ -549,6 +564,11 @@
     return 0;
   }
 
+  /**
+   * @param {QLDockItem} item
+   * @param {string} query
+   * @returns {number}
+   */
   function scoreShortcutItem(item, query) {
     if (!item || typeof query !== 'string') return 0;
     const trimmed = query.trim();
@@ -565,6 +585,11 @@
     return nameScore >= urlScore ? nameScore : urlScore;
   }
 
+  /**
+   * @param {QLDockItem[]} items
+   * @param {string} query
+   * @returns {QLDockItem[]}
+   */
   function filterAndRankItems(items, query) {
     if (!Array.isArray(items)) return [];
     const trimmed = typeof query === 'string' ? query.trim() : '';
@@ -594,6 +619,11 @@
     return scored.map((entry) => entry.item);
   }
 
+  /**
+   * @param {HTMLElement} container
+   * @param {QLDockPanelOptions} [options]
+   * @returns {QLDockPanelApi}
+   */
   function mountPanel(container, options) {
     const opts = options || {};
     const mode = opts.mode || 'dock'; // 'dock' | 'popup' | 'tab'
@@ -722,7 +752,8 @@
     regFileInput.addEventListener('change', async (e) => {
       state.filePicking = false;
       notifyLock();
-      const file = e.target.files && e.target.files[0];
+      const target = /** @type {HTMLInputElement} */ (e.target);
+      const file = target.files && target.files[0];
       regFileInput.value = '';
       if (!file) return;
       await handleRegFileSelected(file);
@@ -1660,7 +1691,8 @@
           fileInput.addEventListener('change', async (e) => {
             state.filePicking = false;
             notifyLock();
-            const file = e.target.files && e.target.files[0];
+            const target = /** @type {HTMLInputElement} */ (e.target);
+            const file = target.files && target.files[0];
             fileInput.value = '';
             if (!file) return;
             try {
@@ -2175,7 +2207,8 @@
       importInput.addEventListener('change', async (e) => {
         state.filePicking = false;
         notifyLock();
-        const file = e.target.files && e.target.files[0];
+        const target = /** @type {HTMLInputElement} */ (e.target);
+        const file = target.files && target.files[0];
         importInput.value = '';
         if (!file) return;
         if (typeof file.size === 'number' && file.size > MAX_REG_FILE_BYTES) {
@@ -2277,7 +2310,7 @@
         checkbox.className = 'ql-reg-check';
         checkbox.checked = entry.selected;
         checkbox.addEventListener('change', (e) => {
-          entry.selected = e.target.checked;
+          entry.selected = /** @type {HTMLInputElement} */ (e.target).checked;
           updateSubmitLabel();
         });
 
