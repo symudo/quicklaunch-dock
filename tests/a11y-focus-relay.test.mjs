@@ -349,7 +349,7 @@ function loadPanelContext(mockChrome, doc, win) {
   return ctx;
 }
 
-test('panel.js：render() 在 Shadow DOM 与 Popup 模式下均保留焦点并在控件消失时回退到 focusPrimary()', async () => {
+test('panel.js：render() 在 Shadow DOM 与 Popup 模式下保留焦点并收敛 focusPrimary() 回退时机', async () => {
   const { mockChrome } = createMockChrome();
   const { doc, win } = createFocusAwareDom();
   const ctx = loadPanelContext(mockChrome, doc, win);
@@ -390,20 +390,43 @@ test('panel.js：render() 在 Shadow DOM 与 Popup 模式下均保留焦点并�
   pinBtn.click();
   assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'header-pin');
 
-  // 聚焦并点击 header-settings -> 切换视图后原按钮移除，回退到 focusPrimary()
+  // 聚焦并点击 header-add -> 切换到表单视图时不应由 restoreFocusTarget() 抢占焦点，交由表单初始化聚焦 nameInput
+  const addBtn = dockContainer.querySelector('[data-focus-key="header-add"]');
+  addBtn.focus();
+  addBtn.click();
+  assert.equal(shadow.activeElement, null, '视图切换到表单时不应同步回退到 focusPrimary()');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(shadow.activeElement && shadow.activeElement.tagName, 'INPUT', '表单初始化应正常聚焦名称输入框');
+  dockContainer.querySelector('[data-focus-key="header-back"]').click();
+
+  // 聚焦并点击 header-settings -> 切换视图后原按钮移除，不无条件回退到 focusPrimary()
   const settingsBtn = dockContainer.querySelector('[data-focus-key="header-settings"]');
   settingsBtn.focus();
   settingsBtn.click();
-  assert.ok(shadow.activeElement);
-  assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'header-back');
+  assert.equal(shadow.activeElement, null, '切换到设置视图时不应无条件回退到 header-back');
 
-  // 在设置页点击 .ql-seg 按钮 -> render() 后焦点保留在同一个按钮上
+  // 在设置页点击头部主题切换按钮 -> render() 后焦点保留在 header-theme 上
+  const themeToggleBtn = dockContainer.querySelector('[data-focus-key="header-theme"]');
+  assert.ok(themeToggleBtn);
+  themeToggleBtn.focus();
+  themeToggleBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'header-theme');
+
+  // 在设置页点击 .ql-seg 与 .ql-switch 按钮 -> render() 后焦点保留在同一个控件上
   const leftSideBtn = dockContainer.querySelector('[data-focus-key="seg-side-left"]');
   assert.ok(leftSideBtn);
   leftSideBtn.focus();
   leftSideBtn.click();
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'seg-side-left');
+
+  const hoverSwitch = dockContainer.querySelector('[data-focus-key="switch-hoverOpen"]');
+  assert.ok(hoverSwitch);
+  hoverSwitch.focus();
+  hoverSwitch.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'switch-hoverOpen');
 
   const darkThemeBtn = dockContainer.querySelector('[data-focus-key="seg-theme-dark"]');
   assert.ok(darkThemeBtn);
@@ -420,14 +443,13 @@ test('panel.js：render() 在 Shadow DOM 与 Popup 模式下均保留焦点并�
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'site-toggle-current');
 
-  // 点击移除已隐藏域名按钮 -> 该按钮被移除后回退到 focusPrimary()
+  // 点击移除最后一个已隐藏域名按钮 -> 该按钮被移除后不应意外跳回 header-back
   const rmBtn = dockContainer.querySelector('[data-focus-key="site-remove-example.com"]');
   assert.ok(rmBtn);
   rmBtn.focus();
   rmBtn.click();
   await new Promise((r) => setTimeout(r, 40));
-  assert.ok(shadow.activeElement);
-  assert.equal(shadow.activeElement.getAttribute('data-focus-key'), 'header-back');
+  assert.equal(shadow.activeElement, null, '移除最后一个黑名单域名时不应抢夺焦点到 header-back');
 
   dockApi.destroy();
 
@@ -557,12 +579,12 @@ test('panel.js：编辑表单与设置页的所有 .ql-seg 分段控件均具备
   assert.deepEqual(formToggleKeys, ['form-icon-type-auto', 'form-icon-type-emoji', 'form-icon-type-image']);
   formApi.destroy();
 
-  // 2. Settings view
+  // 2. Settings view (Adwaita addSegRow + addSwitchRow)
   const settingsApi = ctx.QLDock.mountPanel(container, { mode: 'popup', initialView: 'settings' });
   await new Promise((r) => setTimeout(r, 40));
 
   const settingSegs = container.querySelectorAll('.ql-seg');
-  assert.ok(settingSegs.length >= 4);
+  assert.ok(settingSegs.length >= 3);
   const seenIds = new Set();
   for (const seg of settingSegs) {
     assert.equal(seg.getAttribute('role'), 'group');
@@ -573,6 +595,8 @@ test('panel.js：编辑表单与设置页的所有 .ql-seg 分段控件均具备
     const lbl = doc.getElementById(lblId);
     assert.ok(lbl && lbl.textContent.trim().length > 0, `找不到对应 label: ${lblId}`);
   }
+  const hoverSwitch = container.querySelector('[data-focus-key="switch-hoverOpen"]');
+  assert.ok(hoverSwitch && hoverSwitch.getAttribute('role') === 'switch');
   settingsApi.destroy();
 });
 
@@ -682,14 +706,15 @@ function runInteractiveLauncherEnv(search) {
   return { card, elements, document, sentMessages, advanceTime };
 }
 
-test('launcher/launch.js：.card 交互自动暂停倒计时、支持延长倒计时与按钮隐藏时转移焦点', async () => {
+test('launcher/launch.js：仅键盘交互自动暂停倒计时（不因 pointerenter 卡住）、支持延长倒计时与按钮隐藏时转移焦点', async () => {
   const html = fs.readFileSync(path.join(ROOT, 'launcher/launch.html'), 'utf8');
   assert.ok(html.includes('id="extendBtn"'), 'launch.html 应包含延长倒计时按钮 #extendBtn');
+  assert.ok(html.includes('class="card-header"') && html.includes('class="card-body"'), 'launch.html 应保留 Adwaita 卡片结构');
 
   const query = '?url=' + encodeURIComponent('obsidian://open?vault=Work') + '&name=Obsidian&openerTabId=100&known=1';
 
-  // 1. focusin / keydown / pointerenter 均立即暂停自动关闭
-  for (const evType of ['focusin', 'keydown', 'pointerenter']) {
+  // 1. focusin / keydown 立即暂停自动关闭
+  for (const evType of ['focusin', 'keydown']) {
     const env = runInteractiveLauncherEnv(query);
     assert.equal(env.elements.pauseBtn.style.display, '');
     assert.equal(env.elements.extendBtn.style.display, '');
@@ -699,6 +724,16 @@ test('launcher/launch.js：.card 交互自动暂停倒计时、支持延长倒�
     assert.equal(env.elements.pauseBtn.style.display, '');
     assert.equal(env.elements.extendBtn.style.display, '');
   }
+
+  // 1b. pointerenter 不应暂停自动关闭，避免鼠标误停导致中转页残留
+  const envPointer = runInteractiveLauncherEnv(query);
+  await envPointer.card.trigger('pointerenter');
+  await envPointer.advanceTime(1000);
+  assert.deepEqual(
+    envPointer.sentMessages,
+    [{ type: 'QLDOCK_CLOSE_LAUNCHER', openerTabId: 100 }],
+    'pointerenter 不应阻止已授权协议自动关闭'
+  );
 
   // 2. 点击 #extendBtn 延长 10 秒自动关闭
   const envExtend = runInteractiveLauncherEnv(query);

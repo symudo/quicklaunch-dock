@@ -52,6 +52,29 @@
 
   const protocol = window.QLDock && window.QLDock.protocol;
   const store = window.QLDock && window.QLDock.store;
+
+  function applyTheme(theme) {
+    if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
+      document.documentElement.setAttribute('data-theme', theme === 'light' || theme === 'dark' ? theme : 'auto');
+    }
+  }
+
+  if (store && typeof store.loadSettings === 'function') {
+    store
+      .loadSettings()
+      .then((settings) => {
+        applyTheme(settings && settings.theme);
+      })
+      .catch(() => {
+        applyTheme('auto');
+      });
+  }
+  if (store && typeof store.onSettingsChange === 'function') {
+    store.onSettingsChange((settings) => {
+      applyTheme(settings && settings.theme);
+    });
+  }
+
   const check = protocol ? protocol.validateUrl(rawUrl) : { valid: false, reason: '校验模块未加载' };
 
   if (!check.valid || check.kind !== 'custom') {
@@ -155,17 +178,16 @@
       });
     }
 
-    const pauseOnInteraction = () => {
+    const pauseOnKeyboardInteraction = () => {
       if (paused || !autoCloseTimer) return;
       clearAutoClose();
       statusEl.textContent =
-        '检测到键盘或指针交互，已暂停自动关闭。可点击“暂停关闭”停用倒计时，或点击“延长 10 秒”继续倒计时。';
+        '检测到键盘交互，已暂停自动关闭。可点击“暂停关闭”停用倒计时，或点击“延长 10 秒”继续倒计时。';
     };
 
     if (cardEl && typeof cardEl.addEventListener === 'function') {
-      cardEl.addEventListener('focusin', pauseOnInteraction);
-      cardEl.addEventListener('keydown', pauseOnInteraction);
-      cardEl.addEventListener('pointerenter', pauseOnInteraction);
+      cardEl.addEventListener('focusin', pauseOnKeyboardInteraction);
+      cardEl.addEventListener('keydown', pauseOnKeyboardInteraction);
     }
 
     pauseBtn.addEventListener('click', () => {

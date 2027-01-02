@@ -10,6 +10,96 @@
     return node;
   }
 
+  const SYMBOLIC_ICON_PATHS = {
+    sun: [
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '3' } },
+      { tag: 'path', attrs: { d: 'M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1' } }
+    ],
+    moon: [
+      { tag: 'path', attrs: { d: 'M13.2 9.9A5.6 5.6 0 0 1 6.1 2.8a5.8 5.8 0 1 0 7.1 7.1z' } }
+    ],
+    back: [
+      { tag: 'path', attrs: { d: 'M10 3.2L5.2 8 10 12.8' } }
+    ],
+    pin: [
+      { tag: 'path', attrs: { d: 'M5.5 2.5h5l-.8 3.6 2 1.9v1.2H4.3V8l2-1.9-.8-3.6zM8 9.2v4.3' } }
+    ],
+    settings: [
+      { tag: 'path', attrs: { d: 'M2.2 4.5h3.2M9.4 4.5h4.4M2.2 11.5h6.4M12.6 11.5h1.2' } },
+      { tag: 'circle', attrs: { cx: '7.4', cy: '4.5', r: '1.8' } },
+      { tag: 'circle', attrs: { cx: '10.6', cy: '11.5', r: '1.8' } }
+    ],
+    plus: [
+      { tag: 'path', attrs: { d: 'M8 3.2v9.6M3.2 8h9.6' } }
+    ],
+    dock: [
+      { tag: 'rect', attrs: { x: '2', y: '2.5', width: '12', height: '11', rx: '2' } },
+      { tag: 'path', attrs: { d: 'M10.5 2.5v11' } }
+    ],
+    hover: [
+      { tag: 'path', attrs: { d: 'M3.5 2.5l8.8 4.4-3.7 1.3-1.3 3.7-3.8-9.4z' } }
+    ],
+    palette: [
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+      { tag: 'path', attrs: { d: 'M8 2.5v11a5.5 5.5 0 0 0 0-11z', fill: 'currentColor', stroke: 'none' } }
+    ],
+    globe: [
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+      { tag: 'path', attrs: { d: 'M2.7 8h10.6M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5z' } }
+    ],
+    link: [
+      { tag: 'path', attrs: { d: 'M6.5 9.5l3-3M5.3 11.4l-1 1a2.5 2.5 0 0 1-3.5-3.5l1.6-1.6a2.5 2.5 0 0 1 3.5 0M10.7 4.6l1-1a2.5 2.5 0 0 1 3.5 3.5l-1.6 1.6a2.5 2.5 0 0 1-3.5 0' } }
+    ],
+    eye: [
+      { tag: 'path', attrs: { d: 'M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z' } },
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '1.8' } }
+    ],
+    backup: [
+      { tag: 'path', attrs: { d: 'M2.5 9.8v2.5a1.2 1.2 0 0 0 1.2 1.2h8.6a1.2 1.2 0 0 0 1.2-1.2V9.8M8 2.5v7.2M5.2 6.9L8 9.7l2.8-2.8' } }
+    ]
+  };
+
+  function createSymbolicIcon(name, fallbackText) {
+    if (typeof document.createElementNS === 'function' && SYMBOLIC_ICON_PATHS[name]) {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'ql-sym-icon');
+      svg.setAttribute('viewBox', '0 0 16 16');
+      svg.setAttribute('width', '16');
+      svg.setAttribute('height', '16');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.5');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('aria-hidden', 'true');
+      SYMBOLIC_ICON_PATHS[name].forEach((shape) => {
+        const node = document.createElementNS(ns, shape.tag);
+        Object.keys(shape.attrs).forEach((k) => {
+          node.setAttribute(k, shape.attrs[k]);
+        });
+        svg.appendChild(node);
+      });
+      return svg;
+    }
+    const span = el('span', 'ql-sym-icon', fallbackText || '');
+    span.setAttribute('aria-hidden', 'true');
+    return span;
+  }
+
+  function isDarkEffective(theme) {
+    if (theme === 'dark') return true;
+    if (theme === 'light') return false;
+    try {
+      return Boolean(
+        typeof global.matchMedia === 'function' &&
+          global.matchMedia('(prefers-color-scheme: dark)').matches
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   function resizeImageToDataUrl(file, maxSize) {
     return new Promise((resolve, reject) => {
       if (!file || !file.type || !file.type.startsWith('image/')) {
@@ -410,6 +500,8 @@
     let toastTimer = null;
     let itemsHostRef = null;
     let layoutBtnRef = null;
+    let themeBtnRef = null;
+    let subtitleRef = null;
     let searchInputRef = null;
     let hasSearchBarRendered = false;
     let didPopupAutoFocus = false;
@@ -722,6 +814,44 @@
       btn.setAttribute('aria-label', layoutLabel);
     }
 
+    function syncThemeButton(btn) {
+      if (!btn) return;
+      const darkNow = isDarkEffective(state.settings.theme);
+      const themeLabel = darkNow ? '切换为浅色主题' : '切换为深色主题';
+      btn.textContent = '';
+      btn.appendChild(createSymbolicIcon(darkNow ? 'sun' : 'moon', darkNow ? '☀' : '☾'));
+      btn.title = themeLabel;
+      btn.setAttribute('aria-label', themeLabel);
+      btn.setAttribute('aria-pressed', String(darkNow));
+    }
+
+    function syncSubtitle() {
+      if (!subtitleRef || state.view !== 'list') return;
+      subtitleRef.textContent =
+        state.items.length > 0 ? `共 ${state.items.length} 项快捷启动` : '快捷启动坞';
+    }
+
+    function createThemeToggleButton() {
+      const themeBtn = el('button', 'ql-icon-btn');
+      themeBtn.type = 'button';
+      themeBtn.setAttribute('data-role', 'theme-toggle');
+      themeBtn.setAttribute('data-focus-key', 'header-theme');
+      syncThemeButton(themeBtn);
+      themeBtn.addEventListener('click', () => {
+        runSafe(async () => {
+          const nextTheme = isDarkEffective(state.settings.theme) ? 'light' : 'dark';
+          state.settings = await store.saveSettings({ theme: nextTheme });
+          notifySettings();
+          syncThemeButton(themeBtnRef);
+          if (state.view === 'settings') {
+            render();
+          }
+        });
+      });
+      themeBtnRef = themeBtn;
+      return themeBtn;
+    }
+
     function triggerDirectProtocolInPage(url) {
       const a = document.createElement('a');
       a.href = url;
@@ -779,10 +909,10 @@
 
     function renderHeader() {
       const header = el('div', 'ql-header');
+      const startSlot = el('div', 'ql-header-start');
+      const centerSlot = el('div', 'ql-header-center');
+      const actions = el('div', 'ql-header-actions');
 
-      const brand = el('div', 'ql-brand');
-      const dot = el('span', 'ql-brand-dot', '⚡');
-      dot.setAttribute('aria-hidden', 'true');
       const titleText =
         state.view === 'form'
           ? state.editingId
@@ -793,22 +923,40 @@
           : state.view === 'reg-import'
           ? '从 .reg 批量导入'
           : 'QuickLaunch';
-      brand.appendChild(dot);
-      brand.appendChild(el('span', '', titleText));
-      header.appendChild(brand);
 
-      const actions = el('div', 'ql-header-actions');
+      const subtitleText =
+        state.view === 'form'
+          ? state.editingId
+            ? '修改协议或图标'
+            : '新建启动条目'
+          : state.view === 'settings'
+          ? '偏好与数据管理'
+          : state.view === 'reg-import'
+          ? '批量协议预览'
+          : state.items.length > 0
+          ? `共 ${state.items.length} 项快捷启动`
+          : '快捷启动坞';
+
+      const brand = el('div', 'ql-brand');
+      brand.appendChild(el('span', 'ql-brand-title', titleText));
+      centerSlot.appendChild(brand);
+
+      const subtitle = el('div', 'ql-header-subtitle', subtitleText);
+      subtitleRef = subtitle;
+      centerSlot.appendChild(subtitle);
 
       if (state.view !== 'list') {
-        const backBtn = el('button', 'ql-icon-btn', '✕');
+        const backBtn = el('button', 'ql-icon-btn');
         backBtn.type = 'button';
         backBtn.title = '返回';
         backBtn.setAttribute('aria-label', '返回');
         backBtn.setAttribute('data-focus-key', 'header-back');
+        backBtn.appendChild(createSymbolicIcon('back', '←'));
         backBtn.addEventListener('click', () => {
           returnToList();
         });
-        actions.appendChild(backBtn);
+        startSlot.appendChild(backBtn);
+        actions.appendChild(createThemeToggleButton());
       } else {
         const layoutBtn = el('button', 'ql-icon-btn');
         layoutBtn.type = 'button';
@@ -823,16 +971,18 @@
           });
         });
         layoutBtnRef = layoutBtn;
-        actions.appendChild(layoutBtn);
+        startSlot.appendChild(layoutBtn);
+        startSlot.appendChild(createThemeToggleButton());
 
         if (mode === 'dock') {
           const pinLabel = state.pinned ? '取消固定面板' : '固定展开面板';
-          const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''), '📌');
+          const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''));
           pinBtn.type = 'button';
           pinBtn.title = pinLabel;
           pinBtn.setAttribute('aria-label', pinLabel);
           pinBtn.setAttribute('aria-pressed', String(state.pinned));
           pinBtn.setAttribute('data-focus-key', 'header-pin');
+          pinBtn.appendChild(createSymbolicIcon('pin', '📌'));
           pinBtn.addEventListener('click', () => {
             state.pinned = !state.pinned;
             render();
@@ -840,22 +990,24 @@
           actions.appendChild(pinBtn);
         }
 
-        const settingsBtn = el('button', 'ql-icon-btn', '⚙');
+        const settingsBtn = el('button', 'ql-icon-btn');
         settingsBtn.type = 'button';
         settingsBtn.title = '设置与备份';
         settingsBtn.setAttribute('aria-label', '设置与备份');
         settingsBtn.setAttribute('data-focus-key', 'header-settings');
+        settingsBtn.appendChild(createSymbolicIcon('settings', '⚙'));
         settingsBtn.addEventListener('click', () => {
           state.view = 'settings';
           render();
         });
         actions.appendChild(settingsBtn);
 
-        const addBtn = el('button', 'ql-icon-btn is-primary', '+');
+        const addBtn = el('button', 'ql-icon-btn is-primary');
         addBtn.type = 'button';
         addBtn.title = '新增快捷方式';
         addBtn.setAttribute('aria-label', '新增快捷方式');
         addBtn.setAttribute('data-focus-key', 'header-add');
+        addBtn.appendChild(createSymbolicIcon('plus', '+'));
         addBtn.addEventListener('click', () => {
           state.view = 'form';
           state.editingId = null;
@@ -865,6 +1017,8 @@
         actions.appendChild(addBtn);
       }
 
+      header.appendChild(startSlot);
+      header.appendChild(centerSlot);
       header.appendChild(actions);
       return header;
     }
@@ -1218,7 +1372,10 @@
         form.appendChild(regBanner);
       }
 
+      const formCard = el('div', 'ql-boxed-list');
+
       // 名称
+      const nameRow = el('div', 'ql-boxed-row');
       const nameField = el('div', 'ql-field');
       nameField.appendChild(el('label', 'ql-label', '名称'));
       const nameInput = el('input', 'ql-input');
@@ -1231,9 +1388,11 @@
         formState.name = e.target.value;
       });
       nameField.appendChild(nameInput);
-      form.appendChild(nameField);
+      nameRow.appendChild(nameField);
+      formCard.appendChild(nameRow);
 
       // URL / 自定义协议
+      const urlRow = el('div', 'ql-boxed-row');
       const urlField = el('div', 'ql-field');
       const urlLabel = el('label', 'ql-label');
       urlLabel.appendChild(el('span', '', '自定义协议或链接'));
@@ -1277,9 +1436,11 @@
         updateUrlBadge();
       });
       updateUrlBadge();
-      form.appendChild(urlField);
+      urlRow.appendChild(urlField);
+      formCard.appendChild(urlRow);
 
       // 图标类型
+      const iconRow = el('div', 'ql-boxed-row');
       const iconField = el('div', 'ql-field');
       const iconLabelId = `${panelUid}-form-icon-type-label`;
       const iconLabel = el('label', 'ql-label', '图标样式');
@@ -1385,7 +1546,9 @@
       iconField.appendChild(seg);
       iconField.appendChild(iconDetailBox);
       renderIconDetail();
-      form.appendChild(iconField);
+      iconRow.appendChild(iconField);
+      formCard.appendChild(iconRow);
+      form.appendChild(formCard);
 
       // 底部操作按钮
       const footer = el('div', 'ql-form-footer');
@@ -1511,12 +1674,39 @@
       const body = el('div', 'ql-body');
       const wrap = el('div', 'ql-form');
 
-      function addSegField(groupKey, labelText, optionsList, currentValue, onSelect, isTwo) {
-        const field = el('div', 'ql-field');
+      function createGroup(title) {
+        const group = el('div', 'ql-group');
+        group.appendChild(el('div', 'ql-group-title', title));
+        const list = el('div', 'ql-boxed-list');
+        group.appendChild(list);
+        wrap.appendChild(group);
+        return list;
+      }
+
+      function createRowHead(iconName, fallbackGlyph, titleText, captionText, labelId) {
+        const head = el('div', 'ql-boxed-row-head');
+        const iconBox = el('span', 'ql-boxed-row-icon');
+        iconBox.setAttribute('aria-hidden', 'true');
+        iconBox.appendChild(createSymbolicIcon(iconName, fallbackGlyph));
+        head.appendChild(iconBox);
+
+        const textWrap = el('div', 'ql-boxed-row-text');
+        const titleEl = el('label', 'ql-label ql-boxed-row-title', titleText);
+        if (labelId) {
+          titleEl.id = labelId;
+        }
+        textWrap.appendChild(titleEl);
+        if (captionText) {
+          textWrap.appendChild(el('span', 'ql-boxed-row-caption', captionText));
+        }
+        head.appendChild(textWrap);
+        return head;
+      }
+
+      function addSegRow(listEl, groupKey, iconName, fallbackGlyph, labelText, captionText, optionsList, currentValue, onSelect, isTwo) {
+        const row = el('div', 'ql-boxed-row');
         const labelId = `${panelUid}-seg-${groupKey}-label`;
-        const labelEl = el('label', 'ql-label', labelText);
-        labelEl.id = labelId;
-        field.appendChild(labelEl);
+        row.appendChild(createRowHead(iconName, fallbackGlyph, labelText, captionText, labelId));
         const seg = el('div', 'ql-seg' + (isTwo ? ' is-two' : ''));
         seg.setAttribute('role', 'group');
         seg.setAttribute('aria-labelledby', labelId);
@@ -1532,8 +1722,27 @@
           });
           seg.appendChild(btn);
         });
-        field.appendChild(seg);
-        wrap.appendChild(field);
+        row.appendChild(seg);
+        listEl.appendChild(row);
+      }
+
+      function addSwitchRow(listEl, switchKey, iconName, fallbackGlyph, labelText, captionText, checked, onToggle) {
+        const row = el('div', 'ql-boxed-row is-inline');
+        row.appendChild(createRowHead(iconName, fallbackGlyph, labelText, captionText));
+        const sw = el('button', 'ql-switch');
+        sw.type = 'button';
+        sw.setAttribute('role', 'switch');
+        sw.setAttribute('aria-checked', String(Boolean(checked)));
+        sw.setAttribute('aria-label', labelText);
+        if (switchKey) {
+          sw.setAttribute('data-focus-key', `switch-${switchKey}`);
+        }
+        sw.appendChild(el('span', 'ql-switch-thumb'));
+        sw.addEventListener('click', () => {
+          runSafe(() => onToggle(!checked));
+        });
+        row.appendChild(sw);
+        listEl.appendChild(row);
       }
 
       function createSettingSaver(key) {
@@ -1544,9 +1753,15 @@
         };
       }
 
-      addSegField(
+      // 1. 边缘栏行为
+      const dockGroup = createGroup('边缘栏');
+      addSegRow(
+        dockGroup,
         'side',
-        '边缘停靠位置（也可直接上下拖动拉手）',
+        'dock',
+        '◫',
+        '边缘停靠位置',
+        '也可直接上下拖动拉手调整高度',
         [
           { value: 'right', label: '靠右边缘' },
           { value: 'left', label: '靠左边缘' }
@@ -1556,21 +1771,26 @@
         true
       );
 
-      addSegField(
+      addSwitchRow(
+        dockGroup,
         'hoverOpen',
-        '边缘栏呼出方式',
-        [
-          { value: true, label: '悬停自动滑出' },
-          { value: false, label: '仅点击展开' }
-        ],
+        'hover',
+        '↗',
+        '悬停自动滑出',
+        state.settings.hoverOpen ? '鼠标靠近边缘拉手自动展开' : '仅在点击拉手时展开面板',
         state.settings.hoverOpen,
-        createSettingSaver('hoverOpen'),
-        true
+        createSettingSaver('hoverOpen')
       );
 
-      addSegField(
+      // 2. 外观与图标
+      const appearanceGroup = createGroup('外观与图标');
+      addSegRow(
+        appearanceGroup,
         'theme',
+        'palette',
+        '◐',
         '主题外观',
+        '跟随系统或固定浅色 / 深色风格',
         [
           { value: 'auto', label: '跟随系统' },
           { value: 'light', label: '浅色' },
@@ -1583,9 +1803,13 @@
 
       if (supportsOptionalFaviconSetting()) {
         const autoFaviconActive = Boolean(state.settings.autoFavicon && state.faviconGranted);
-        addSegField(
+        addSegRow(
+          appearanceGroup,
           'autoFavicon',
+          'globe',
+          '🌐',
           '自动显示网页图标',
+          '使用浏览器本地缓存的网站图标（按需授权）',
           [
             { value: false, label: '关闭（首字徽章）' },
             {
@@ -1644,9 +1868,15 @@
         );
       }
 
-      addSegField(
+      // 3. 协议启动
+      const protocolGroup = createGroup('协议启动');
+      addSegRow(
+        protocolGroup,
         'launchMode',
+        'link',
+        '⚡',
         '自定义协议打开方式',
+        '选择原页静默直连或同源中转页',
         [
           { value: 'direct', label: '原页直连（不开新页）' },
           { value: 'relay', label: '同源中转（自动返回）' }
@@ -1656,7 +1886,10 @@
         true
       );
 
-      const resetRow = el('div', 'ql-btn-wrap');
+      const resetRow = el('div', 'ql-boxed-row is-inline');
+      resetRow.appendChild(
+        createRowHead('settings', '↺', '中转页授权记录', '清除后下次拉起将重新引导勾选')
+      );
       const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
       resetBtn.type = 'button';
       resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
@@ -1667,24 +1900,28 @@
         });
       });
       resetRow.appendChild(resetBtn);
-      wrap.appendChild(resetRow);
+      protocolGroup.appendChild(resetRow);
 
-      wrap.appendChild(el('div', 'ql-divider'));
-
-      // 当前网站隐藏与黑名单管理
+      // 4. 当前网站隐藏与黑名单管理
       if (currentHostname || (state.settings.hiddenHosts && state.settings.hiddenHosts.length > 0)) {
-        const siteField = el('div', 'ql-field');
-        siteField.appendChild(el('label', 'ql-label', '站点边缘栏显示控制（全屏视频会自动隐藏）'));
+        const siteGroup = createGroup('站点显示控制');
 
         if (currentHostname) {
           const isHiddenNow = store.isHostHidden(state.settings, currentHostname);
+          const siteRow = el('div', 'ql-boxed-row is-inline');
+          siteRow.appendChild(
+            createRowHead('eye', '👁', currentHostname, '全屏视频时会自动隐藏边缘栏')
+          );
           const toggleSiteBtn = el(
             'button',
             'ql-btn is-sm' + (isHiddenNow ? ' is-primary' : ''),
-            isHiddenNow ? `在 ${currentHostname} 恢复显示` : `在 ${currentHostname} 隐藏边缘栏`
+            isHiddenNow ? '恢复显示' : '隐藏边缘栏'
           );
           toggleSiteBtn.type = 'button';
           toggleSiteBtn.setAttribute('data-focus-key', 'site-toggle-current');
+          toggleSiteBtn.title = isHiddenNow
+            ? `在 ${currentHostname} 恢复显示`
+            : `在 ${currentHostname} 隐藏边缘栏`;
           toggleSiteBtn.addEventListener('click', () => {
             runSafe(async () => {
               state.settings = await store.toggleHiddenHost(currentHostname);
@@ -1697,11 +1934,14 @@
               render();
             });
           });
-          siteField.appendChild(toggleSiteBtn);
+          siteRow.appendChild(toggleSiteBtn);
+          siteGroup.appendChild(siteRow);
         }
 
         const hiddenList = state.settings.hiddenHosts || [];
         if (hiddenList.length > 0) {
+          const chipsRow = el('div', 'ql-boxed-row');
+          chipsRow.appendChild(el('span', 'ql-boxed-row-caption', '已隐藏边缘栏的站点'));
           const chips = el('div', 'ql-host-chips');
           hiddenList.forEach((h) => {
             const tag = el('span', 'ql-host-tag');
@@ -1722,16 +1962,17 @@
             tag.appendChild(rmBtn);
             chips.appendChild(tag);
           });
-          siteField.appendChild(chips);
+          chipsRow.appendChild(chips);
+          siteGroup.appendChild(chipsRow);
         }
-
-        wrap.appendChild(siteField);
-        wrap.appendChild(el('div', 'ql-divider'));
       }
 
-      // 备份与恢复
-      const backupField = el('div', 'ql-field');
-      backupField.appendChild(el('label', 'ql-label', '数据迁移与快速导入（也支持直接拖入 .reg 文件）'));
+      // 5. 备份与恢复
+      const backupGroup = createGroup('数据迁移与备份');
+      const backupRow = el('div', 'ql-boxed-row');
+      backupRow.appendChild(
+        createRowHead('backup', '⇅', '快速导入与配置备份', '也支持直接拖入 .reg 文件到面板')
+      );
       const btnRow = el('div', 'ql-btn-wrap');
 
       const importRegBtn = el('button', 'ql-btn is-sm is-primary', '导入 .reg');
@@ -1809,8 +2050,8 @@
       btnRow.appendChild(importBtn);
       btnRow.appendChild(sampleBtn);
       btnRow.appendChild(importInput);
-      backupField.appendChild(btnRow);
-      wrap.appendChild(backupField);
+      backupRow.appendChild(btnRow);
+      backupGroup.appendChild(backupRow);
 
       const tipText =
         state.settings.launchMode === 'relay'
@@ -2019,7 +2260,7 @@
       return walk(panel);
     }
 
-    function restoreFocusTarget(target) {
+    function restoreFocusTarget(target, options) {
       if (!target) return;
       const match =
         findFocusableByAttr('data-focus-key', target.focusKey) ||
@@ -2028,13 +2269,17 @@
         match.focus();
         return;
       }
-      focusPrimary();
+      if (options && options.fallbackToPrimary && state.view === 'list') {
+        focusPrimary();
+      }
     }
 
-    function render() {
+    function render(renderOpts) {
       const focusTarget = captureFocusTarget();
       itemsHostRef = null;
       layoutBtnRef = null;
+      themeBtnRef = null;
+      subtitleRef = null;
       searchInputRef = null;
       panel.textContent = '';
       panel.appendChild(renderHeader());
@@ -2047,17 +2292,19 @@
       } else {
         panel.appendChild(renderListView());
       }
-      restoreFocusTarget(focusTarget);
+      restoreFocusTarget(focusTarget, renderOpts);
       notifyLock();
     }
 
     function refreshListInPlace() {
       const needsSearchBar = state.items.length > 0;
       if (!itemsHostRef || needsSearchBar !== hasSearchBarRendered) {
-        render();
+        render({ fallbackToPrimary: true });
         return;
       }
       syncLayoutButton(layoutBtnRef);
+      syncThemeButton(themeBtnRef);
+      syncSubtitle();
       renderItemsContainer(itemsHostRef);
     }
 
@@ -2142,6 +2389,7 @@
       const settingsChanged = Object.prototype.hasOwnProperty.call(data, 'settings');
       const faviconGrantedChanged = Object.prototype.hasOwnProperty.call(data, 'faviconGranted');
       const prevLayout = state.settings && state.settings.layout;
+      const prevTheme = state.settings && state.settings.theme;
       const prevAutoFavicon = Boolean(state.settings && state.settings.autoFavicon);
       const prevFaviconGranted = Boolean(state.faviconGranted);
 
@@ -2156,12 +2404,16 @@
         state.faviconGranted = Boolean(data.faviconGranted);
       }
       const layoutChanged = settingsChanged && state.settings.layout !== prevLayout;
+      const themeChanged = settingsChanged && state.settings.theme !== prevTheme;
       const faviconDisplayChanged =
         (settingsChanged && Boolean(state.settings.autoFavicon) !== prevAutoFavicon) ||
         (faviconGrantedChanged && Boolean(state.faviconGranted) !== prevFaviconGranted);
+      if (themeChanged) {
+        syncThemeButton(themeBtnRef);
+      }
       if (state.view === 'list' && (itemsChanged || layoutChanged || faviconDisplayChanged)) {
         refreshListInPlace();
-      } else if (state.view === 'settings' && faviconDisplayChanged) {
+      } else if (state.view === 'settings' && (faviconDisplayChanged || themeChanged)) {
         render();
       }
     });
