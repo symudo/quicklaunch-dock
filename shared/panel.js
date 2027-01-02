@@ -392,43 +392,86 @@
     return boundaries;
   }
 
+  let dpBufA = new Int32Array(256);
+  let dpBufB = new Int32Array(256);
+
+  function ensureDpBuffers(size) {
+    if (dpBufA.length < size) {
+      let cap = dpBufA.length;
+      while (cap < size) cap *= 2;
+      dpBufA = new Int32Array(cap);
+      dpBufB = new Int32Array(cap);
+    }
+  }
+
+  function isSubsequence(text, query) {
+    const qLen = query.length;
+    const tLen = text.length;
+    if (qLen === 0) return true;
+    if (qLen > tLen) return false;
+    let qi = 0;
+    let qCh = query.charCodeAt(0);
+    for (let ti = 0; ti < tLen; ti++) {
+      if (text.charCodeAt(ti) === qCh) {
+        qi++;
+        if (qi === qLen) return true;
+        qCh = query.charCodeAt(qi);
+      }
+    }
+    return false;
+  }
+
   function findBestSubsequence(lowerText, compactQuery, boundaries, requireBoundary) {
     const m = compactQuery.length;
     const n = lowerText.length;
     if (m === 0 || m > n) return null;
 
-    let prevBest = new Array(n).fill(-1);
-    const firstCh = compactQuery[0];
+    ensureDpBuffers(n);
+    let prevBest = dpBufA;
+    let curBest = dpBufB;
+
+    const firstCh = compactQuery.charCodeAt(0);
+    let hasMatch = false;
     for (let i = 0; i < n; i++) {
-      if (lowerText[i] === firstCh && (!requireBoundary || boundaries[i])) {
+      if (lowerText.charCodeAt(i) === firstCh && (!requireBoundary || boundaries[i])) {
         prevBest[i] = i;
+        hasMatch = true;
+      } else {
+        prevBest[i] = -1;
       }
     }
+    if (!hasMatch) return null;
 
     for (let k = 1; k < m; k++) {
-      const ch = compactQuery[k];
-      const curBest = new Array(n).fill(-1);
+      const ch = compactQuery.charCodeAt(k);
       let prefixBest = -1;
+      hasMatch = false;
       for (let i = 0; i < n; i++) {
-        if (lowerText[i] === ch) {
+        let val = -1;
+        if (lowerText.charCodeAt(i) === ch) {
           if (requireBoundary) {
-            let bestStart = -1;
             if (i > 0 && prevBest[i - 1] !== -1) {
-              bestStart = prevBest[i - 1];
+              val = prevBest[i - 1];
             }
-            if (boundaries[i] && prefixBest !== -1 && prefixBest > bestStart) {
-              bestStart = prefixBest;
+            if (boundaries[i] && prefixBest !== -1 && prefixBest > val) {
+              val = prefixBest;
             }
-            curBest[i] = bestStart;
           } else if (prefixBest !== -1) {
-            curBest[i] = prefixBest;
+            val = prefixBest;
+          }
+          if (val !== -1) {
+            hasMatch = true;
           }
         }
+        curBest[i] = val;
         if (prevBest[i] > prefixBest) {
           prefixBest = prevBest[i];
         }
       }
+      if (!hasMatch) return null;
+      const tmp = prevBest;
       prevBest = curBest;
+      curBest = tmp;
     }
 
     let bestSpan = Infinity;
@@ -474,6 +517,10 @@
     }
 
     const lowerText = trimmedText.toLowerCase();
+    if (!isSubsequence(lowerText, compactQuery)) {
+      return 0;
+    }
+
     const boundaries = computeWordBoundaries(trimmedText);
     const boundaryMatch = findBestSubsequence(lowerText, compactQuery, boundaries, true);
     if (boundaryMatch) {
@@ -511,6 +558,7 @@
     if (!compactQuery) return 0;
 
     const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
+    if (nameScore >= SEARCH_TIER_EXACT) return nameScore;
     const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
     const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
 
@@ -531,9 +579,12 @@
       const item = items[i];
       if (!item) continue;
       const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
-      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
-      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
-      const score = nameScore >= urlScore ? nameScore : urlScore;
+      let score = nameScore;
+      if (nameScore < SEARCH_TIER_EXACT) {
+        const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+        const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+        if (urlScore > score) score = urlScore;
+      }
       if (score > 0) {
         scored.push({ item, score, index: i });
       }
@@ -1147,8 +1198,18 @@
       return header;
     }
 
+    let filteredCacheItems = null;
+    let filteredCacheSearch = null;
+    let filteredCacheResult = [];
+
     function getFilteredItems() {
-      return filterAndRankItems(state.items, state.search);
+      if (state.items === filteredCacheItems && state.search === filteredCacheSearch) {
+        return filteredCacheResult;
+      }
+      filteredCacheItems = state.items;
+      filteredCacheSearch = state.search;
+      filteredCacheResult = filterAndRankItems(state.items, state.search);
+      return filteredCacheResult;
     }
 
     function clearStaleSearch() {
@@ -1276,12 +1337,22 @@
         });
         input.addEventListener('keydown', (e) => {
           if (e.isComposing || e.keyCode === 229) return;
-          const matched = getFilteredItems();
-          if (matched.length === 0) return;
+          const key = e.key;
+          const isEnter = key === 'Enter';
           const isGrid = state.settings.layout !== 'list';
           const isEmptyInput = input.value.length === 0;
+          const isNavKey =
+            key === 'ArrowDown' ||
+            key === 'ArrowUp' ||
+            (isGrid && isEmptyInput && (key === 'ArrowLeft' || key === 'ArrowRight')) ||
+            (isEmptyInput && (key === 'Home' || key === 'End'));
 
-          if (e.key === 'Enter') {
+          if (!isEnter && !isNavKey) return;
+
+          const matched = getFilteredItems();
+          if (matched.length === 0) return;
+
+          if (isEnter) {
             e.preventDefault();
             const targetIdx =
               state.activeIndex >= 0 && state.activeIndex < matched.length ? state.activeIndex : 0;
@@ -1289,16 +1360,9 @@
             return;
           }
 
-          if (
-            e.key === 'ArrowDown' ||
-            e.key === 'ArrowUp' ||
-            (isGrid && isEmptyInput && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) ||
-            (isEmptyInput && (e.key === 'Home' || e.key === 'End'))
-          ) {
-            e.preventDefault();
-            state.activeIndex = computeNextActiveIndex(e.key, matched.length, isGrid);
-            syncActiveItem(true);
-          }
+          e.preventDefault();
+          state.activeIndex = computeNextActiveIndex(key, matched.length, isGrid);
+          syncActiveItem(true);
         });
         searchInputRef = input;
         searchBar.appendChild(input);

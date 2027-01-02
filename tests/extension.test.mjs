@@ -5156,3 +5156,449 @@ test('panel.js：卡片拖拽排序（bindDragSort）、同项/文件拖入保�
 
   api.destroy();
 });
+
+test('panel.js：搜索框输入普通字符键时 keydown 不触发过滤，Enter 与方向/首尾键正常工作', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  const bgCtx = {
+    chrome: mockChrome,
+    QLDock: ctx.QLDock,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Set,
+    Promise,
+    Error
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8'), bgCtx);
+
+  let nameReads = 0;
+  function makeTrackedItem(id, name, url) {
+    return {
+      id,
+      get name() {
+        nameReads++;
+        return name;
+      },
+      url,
+      iconType: 'auto'
+    };
+  }
+
+  const trackedItems = [
+    makeTrackedItem('1', 'Visual Studio Code', 'https://code.visualstudio.com'),
+    makeTrackedItem('2', 'Version Control', 'https://vcs.example.com'),
+    makeTrackedItem('3', 'VLC Media Player', 'https://videolan.org'),
+    makeTrackedItem('4', 'Vim Editor', 'https://vim.org'),
+    makeTrackedItem('5', 'Obsidian', 'https://obsidian.md')
+  ];
+
+  ctx.QLDock.store.loadAll = async () => ({
+    items: trackedItems,
+    settings: Object.assign({}, ctx.QLDock.store.DEFAULT_SETTINGS, { layout: 'grid' }),
+    faviconGranted: false
+  });
+  ctx.QLDock.store.onChange = () => () => {};
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const searchInput = container.querySelector('.ql-input');
+  assert.ok(searchInput);
+
+  // 先输入 "v" 触发过滤并渲染（4 个命中项在 3 列网格中占两行）
+  searchInput.value = 'v';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-card').length, 4);
+
+  // 在 keydown 阶段输入普通字符、修饰键、非空输入时的左右/首尾键不应触发过滤
+  nameReads = 0;
+  for (const key of ['s', 'c', 'Backspace', 'Shift', 'a', 'ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+    let prevented = false;
+    searchInput.dispatchEvent({
+      type: 'keydown',
+      key,
+      target: searchInput,
+      bubbles: true,
+      preventDefault() {
+        prevented = true;
+      }
+    });
+    assert.equal(prevented, false, `non-navigation key ${key} should not call preventDefault`);
+  }
+  assert.equal(nameReads, 0, 'character/non-nav keydown must not invoke getFilteredItems()');
+
+  // ArrowDown / ArrowUp / Enter 仍正常工作（3 列网格下 0 -> 3 -> 0）
+  searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown', target: searchInput, bubbles: true });
+  let cards = container.querySelectorAll('.ql-card');
+  assert.equal(cards[3].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowUp', target: searchInput, bubbles: true });
+  cards = container.querySelectorAll('.ql-card');
+  assert.equal(cards[0].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Enter', target: searchInput, bubbles: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].url, 'https://vim.org');
+
+  // 输入框清空后，网格模式下的 ArrowRight / ArrowLeft / End / Home 正常工作
+  searchInput.value = '';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-card').length, 5);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowRight', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-card')[1].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'End', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-card')[4].classList.contains('is-active'), true);
+
+  searchInput.dispatchEvent({ type: 'keydown', key: 'Home', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-card')[0].classList.contains('is-active'), true);
+
+  api.destroy();
+});
+
+test('panel.js：重复 ArrowDown / ArrowUp 复用 getFilteredItems 缓存，items 或 search 变化时失效重建', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  let nameReads = 0;
+  function makeTrackedItem(id, name, url) {
+    return {
+      id,
+      get name() {
+        nameReads++;
+        return name;
+      },
+      url,
+      iconType: 'auto'
+    };
+  }
+
+  const initialItems = [
+    makeTrackedItem('1', 'Visual Studio Code', 'https://code.visualstudio.com'),
+    makeTrackedItem('2', 'Version Control', 'https://vcs.example.com'),
+    makeTrackedItem('3', 'VLC Media Player', 'https://videolan.org')
+  ];
+
+  let onChangeCb = null;
+  ctx.QLDock.store.loadAll = async () => ({
+    items: initialItems,
+    settings: Object.assign({}, ctx.QLDock.store.DEFAULT_SETTINGS, { layout: 'list' }),
+    faviconGranted: false
+  });
+  ctx.QLDock.store.onChange = (cb) => {
+    onChangeCb = cb;
+    return () => {
+      onChangeCb = null;
+    };
+  };
+
+  const container = doc.createElement('div');
+  const api = ctx.QLDock.mountPanel(container, { mode: 'popup' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const searchInput = container.querySelector('.ql-input');
+  assert.ok(searchInput);
+
+  // 输入查询 "v"，填充缓存
+  searchInput.value = 'v';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-row').length, 3);
+
+  // 连续 10 次 ArrowDown / ArrowUp 应完全复用缓存，不再读取 item.name 重新评分
+  nameReads = 0;
+  for (let i = 0; i < 5; i++) {
+    searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown', target: searchInput, bubbles: true });
+  }
+  assert.equal(container.querySelectorAll('.ql-row')[2].classList.contains('is-active'), true);
+  for (let i = 0; i < 5; i++) {
+    searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowUp', target: searchInput, bubbles: true });
+  }
+  assert.equal(container.querySelectorAll('.ql-row')[0].classList.contains('is-active'), true);
+  assert.equal(nameReads, 0, 'repeated ArrowDown/ArrowUp must reuse memoized filtered items');
+
+  // state.search 变化时应失效并重新过滤
+  searchInput.value = 'vsc';
+  searchInput.dispatchEvent({ type: 'input', target: searchInput, bubbles: true });
+  assert.ok(nameReads > 0, 'changing search query must recompute filtered items');
+  assert.equal(container.querySelectorAll('.ql-row').length, 2);
+
+  // 再次按 ArrowDown 应继续复用新缓存
+  nameReads = 0;
+  searchInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown', target: searchInput, bubbles: true });
+  assert.equal(container.querySelectorAll('.ql-row')[1].classList.contains('is-active'), true);
+  assert.equal(nameReads, 0, 'navigation after query change must hit updated cache');
+
+  // state.items 引用变化时应失效并重新过滤
+  assert.equal(typeof onChangeCb, 'function');
+  const nextItems = [
+    ...initialItems,
+    makeTrackedItem('4', 'VSCodium', 'https://vscodium.com')
+  ];
+  nameReads = 0;
+  onChangeCb({ items: nextItems });
+  assert.ok(nameReads > 0, 'updating state.items reference must invalidate filtered cache');
+  assert.equal(container.querySelectorAll('.ql-row').length, 3);
+
+  api.destroy();
+});
+
+test('panel.js：优化后的 scoreShortcutItem 与 filterAndRankItems 在各层级、URL、CJK、超长文本与未命中查询上与基线完全一致', () => {
+  const panelMod = { exports: {} };
+  const ctx = {
+    module: panelMod,
+    exports: panelMod.exports,
+    Array,
+    Object,
+    Number,
+    Math,
+    RegExp,
+    String
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'shared/panel.js'), 'utf8'), ctx, { filename: 'shared/panel.js' });
+
+  const { scoreShortcutItem, filterAndRankItems } = panelMod.exports;
+
+  // 参考基线实现（未剪枝 DP + 总是评估 URL）
+  const SEARCH_TIER_EXACT = 5000;
+  const SEARCH_TIER_PREFIX = 4000;
+  const SEARCH_TIER_BOUNDARY = 3000;
+  const SEARCH_TIER_SUBSTRING = 2000;
+  const SEARCH_TIER_SUBSEQUENCE = 1000;
+  const SEARCH_URL_PENALTY = 500;
+  const SEARCH_SEPARATOR_RE = /[\s\-_./\\:;,()[\]{}+&@#?=|~"'`!<>^*%$\u3000\u00b7\u2014\uff1a\uff08\uff09\u3010\u3011\u3001\uff0c\u3002]/;
+  const isUpper = (ch) => ch >= 'A' && ch <= 'Z';
+  const isLower = (ch) => ch >= 'a' && ch <= 'z';
+  const isDigit = (ch) => ch >= '0' && ch <= '9';
+  const isLetter = (ch) => isUpper(ch) || isLower(ch);
+  const isSep = (ch) => !ch || SEARCH_SEPARATOR_RE.test(ch);
+
+  function refBoundaries(text) {
+    const len = text.length;
+    const b = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const ch = text[i];
+      if (isSep(ch)) {
+        b[i] = false;
+      } else if (i === 0) {
+        b[i] = true;
+      } else {
+        const prev = text[i - 1];
+        const next = i + 1 < len ? text[i + 1] : '';
+        b[i] =
+          isSep(prev) ||
+          (isLower(prev) && isUpper(ch)) ||
+          (isUpper(prev) && isUpper(ch) && isLower(next)) ||
+          (!isDigit(prev) && isDigit(ch)) ||
+          (isDigit(prev) && isLetter(ch)) ||
+          (prev.charCodeAt(0) > 127 && (isLetter(ch) || isDigit(ch)));
+      }
+    }
+    return b;
+  }
+
+  function refFindBest(lowerText, compactQuery, boundaries, requireBoundary) {
+    const m = compactQuery.length;
+    const n = lowerText.length;
+    if (m === 0 || m > n) return null;
+    let prev = new Array(n).fill(-1);
+    for (let i = 0; i < n; i++) {
+      if (lowerText[i] === compactQuery[0] && (!requireBoundary || boundaries[i])) prev[i] = i;
+    }
+    for (let k = 1; k < m; k++) {
+      const ch = compactQuery[k];
+      const cur = new Array(n).fill(-1);
+      let prefixBest = -1;
+      for (let i = 0; i < n; i++) {
+        if (lowerText[i] === ch) {
+          if (requireBoundary) {
+            let bestStart = i > 0 && prev[i - 1] !== -1 ? prev[i - 1] : -1;
+            if (boundaries[i] && prefixBest !== -1 && prefixBest > bestStart) bestStart = prefixBest;
+            cur[i] = bestStart;
+          } else if (prefixBest !== -1) {
+            cur[i] = prefixBest;
+          }
+        }
+        if (prev[i] > prefixBest) prefixBest = prev[i];
+      }
+      prev = cur;
+    }
+    let bestSpan = Infinity;
+    let bestStart = Infinity;
+    for (let i = 0; i < n; i++) {
+      if (prev[i] !== -1) {
+        const span = i - prev[i] + 1;
+        if (span < bestSpan || (span === bestSpan && prev[i] < bestStart)) {
+          bestSpan = span;
+          bestStart = prev[i];
+        }
+      }
+    }
+    return bestSpan === Infinity ? null : { start: bestStart, span: bestSpan };
+  }
+
+  function refWithin(qLen, span, start, targetLen) {
+    return (qLen / Math.max(span, qLen)) * 200 + (1 / (1 + start * 0.25)) * 120 + (qLen / Math.max(targetLen, qLen)) * 80;
+  }
+
+  function refScoreField(rawText, normalizedQuery, compactQuery) {
+    if (typeof rawText !== 'string') return 0;
+    const trimmed = rawText.trim();
+    if (!trimmed) return 0;
+    const normalizedText = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const targetLen = normalizedText.length;
+    if (normalizedText === normalizedQuery) return SEARCH_TIER_EXACT + refWithin(normalizedQuery.length, targetLen, 0, targetLen);
+    if (normalizedText.startsWith(normalizedQuery)) return SEARCH_TIER_PREFIX + refWithin(normalizedQuery.length, normalizedQuery.length, 0, targetLen);
+    const lowerText = trimmed.toLowerCase();
+    const boundaries = refBoundaries(trimmed);
+    const bMatch = refFindBest(lowerText, compactQuery, boundaries, true);
+    if (bMatch) return SEARCH_TIER_BOUNDARY + refWithin(compactQuery.length, bMatch.span, bMatch.start, trimmed.length);
+    const subIdx = normalizedText.indexOf(normalizedQuery);
+    if (subIdx !== -1) return SEARCH_TIER_SUBSTRING + refWithin(normalizedQuery.length, normalizedQuery.length, subIdx, targetLen);
+    const sMatch = refFindBest(lowerText, compactQuery, boundaries, false);
+    if (sMatch) return SEARCH_TIER_SUBSEQUENCE + refWithin(compactQuery.length, sMatch.span, sMatch.start, trimmed.length);
+    return 0;
+  }
+
+  function refScoreItem(item, query) {
+    if (!item || typeof query !== 'string') return 0;
+    const trimmed = query.trim();
+    if (!trimmed) return 0;
+    const nq = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const cq = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (!cq) return 0;
+    const ns = refScoreField(item.name, nq, cq);
+    const rus = refScoreField(item.url, nq, cq);
+    const us = rus > 0 ? Math.max(1, rus - SEARCH_URL_PENALTY) : 0;
+    return ns >= us ? ns : us;
+  }
+
+  function refFilterAndRank(items, query) {
+    if (!Array.isArray(items)) return [];
+    const trimmed = typeof query === 'string' ? query.trim() : '';
+    if (!trimmed) return items;
+    const nq = trimmed.replace(/\s+/g, ' ').toLowerCase();
+    const cq = trimmed.replace(/\s+/g, '').toLowerCase();
+    if (!cq) return items;
+    const scored = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const score = refScoreItem(item, query);
+      if (score > 0) scored.push({ item, score, index: i });
+    }
+    scored.sort((a, b) => b.score - a.score || a.index - b.index);
+    return scored.map((e) => e.item);
+  }
+
+  const longName = `${'alpha-beta-gamma-'.repeat(20)}VisualStudioCode-2026`;
+  const dataset = [
+    { name: 'vsc', url: 'https://vsc' }, // exact name AND exact URL
+    { name: 'VSCode', url: 'vscode://open' }, // prefix
+    { name: 'Visual Studio Code', url: 'https://code.visualstudio.com' }, // boundary acronym
+    { name: 'avscb', url: 'https://example.com/sub' }, // substring
+    { name: 'Version control', url: 'https://vcs.example.com' }, // subsequence
+    { name: 'My Editor', url: 'https://code.visualstudio.com/vsc' }, // URL-only match
+    { name: 'api-gateway_v2', url: 'https://api.internal.local/v2' }, // punctuation + digits
+    { name: 'GitHub', url: 'https://github.com' }, // camelCase
+    { name: '微信', url: 'https://weixin.qq.com' }, // CJK exact
+    { name: '微信网页版', url: 'https://wx.qq.com' }, // CJK prefix / subsequence
+    { name: '企业微信', url: 'https://work.weixin.qq.com' }, // CJK substring
+    { name: longName, url: `https://example.com/${'segment/'.repeat(40)}vsc` }, // > 256 chars to grow Int32Array buffers
+    { name: 'Short', url: 'https://short.test' }, // short item after long item to test buffer reuse
+    null,
+    {},
+    { name: '', url: '' },
+    { name: null, url: 'https://github.com/org/repo' },
+    { name: 'OnlyName', url: undefined }
+  ];
+
+  const testQueries = [
+    'vsc',
+    'vscode',
+    'code',
+    'gh',
+    'agv2',
+    'v s c',
+    '微信',
+    '微版',
+    'abgvsc2026',
+    'short',
+    'repo',
+    'zzzz_no_match_999',
+    '',
+    '   '
+  ];
+
+  for (const q of testQueries) {
+    for (const item of dataset) {
+      assert.equal(
+        scoreShortcutItem(item, q),
+        refScoreItem(item, q),
+        `scoreShortcutItem mismatch for query=${JSON.stringify(q)} item=${JSON.stringify(item)}`
+      );
+    }
+    const actual = Array.from(filterAndRankItems(dataset, q));
+    const expected = refFilterAndRank(dataset, q);
+    assert.deepEqual(actual, expected, `filterAndRankItems mismatch for query=${JSON.stringify(q)}`);
+  }
+});
+
