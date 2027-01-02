@@ -53,11 +53,40 @@
   styleEl.textContent = window.QLDock.PANEL_CSS;
   document.head.appendChild(styleEl);
 
+  function getActiveTabPage() {
+    return new Promise((resolve) => {
+      try {
+        if (!window.chrome || !window.chrome.tabs || typeof window.chrome.tabs.query !== 'function') {
+          resolve(null);
+          return;
+        }
+        window.chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          if (window.chrome.runtime && window.chrome.runtime.lastError) {
+            resolve(null);
+            return;
+          }
+          const tab = Array.isArray(tabs) && tabs[0];
+          if (!tab || typeof tab.url !== 'string' || !tab.url) {
+            resolve(null);
+            return;
+          }
+          resolve({
+            title: typeof tab.title === 'string' ? tab.title : '',
+            url: tab.url
+          });
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
   const panelApi = window.QLDock.mountPanel(app, {
     mode: isTabMode ? 'tab' : 'popup',
     initialView,
     initialEditingId,
     initialFormDraft,
+    getCurrentPage: isTabMode ? undefined : getActiveTabPage,
     onSettingsChange(settings) {
       const theme = (settings && settings.theme) || 'auto';
       app.setAttribute('data-theme', theme);

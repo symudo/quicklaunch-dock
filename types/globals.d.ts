@@ -180,12 +180,26 @@ interface QLDockFormDraft {
   createdAt?: number;
 }
 
+interface QLDockCurrentPageInput {
+  title?: string;
+  url?: string;
+}
+
+interface QLDockCurrentPageCapture {
+  capturable: boolean;
+  name: string;
+  url: string;
+  host: string;
+  reason: string;
+}
+
 interface QLDockPanelOptions {
   mode?: 'dock' | 'popup' | 'tab';
   initialView?: string;
   initialEditingId?: string | null;
   initialFormDraft?: QLDockFormDraft | null;
   currentHostname?: string;
+  getCurrentPage?: () => QLDockCurrentPageInput | null | Promise<QLDockCurrentPageInput | null>;
   onLockChange?: (locked: boolean) => void;
   onSettingsChange?: (settings: QLDockSettings) => void;
   onReady?: () => void;
@@ -213,6 +227,10 @@ interface QLDockNamespace {
     runtime?: QLDockRuntimeLike | null,
     options?: QLDockFaviconOptions
   ) => string | null;
+  resolveCurrentPageCapture?: (
+    rawPage: QLDockCurrentPageInput | null | undefined,
+    protocol: QLDockProtocolApi
+  ) => QLDockCurrentPageCapture;
   supportsOptionalFaviconSetting?: (runtime?: QLDockRuntimeLike | null) => boolean;
   computeFrecencyBonus?: (record: QLDockUsageRecord | null | undefined, nowMs?: number) => number;
   scoreShortcutItem?: (

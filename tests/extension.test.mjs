@@ -3627,11 +3627,11 @@ test('panel.js：拖拽覆盖层在 mouseleave 与 window dragend 时复位，de
   assert.equal(getWinListenerCount('drop'), 0);
 });
 
-test('Manifest 权限与 web_accessible_resources：Chrome 将 favicon 放入 optional_permissions 并启用 use_dynamic_url，Firefox 保持不变', () => {
+test('Manifest 权限与 web_accessible_resources：Chrome/Firefox 仅声明 storage 与 activeTab，Chrome 将 favicon 放入 optional_permissions 并启用 use_dynamic_url', () => {
   const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
   const firefoxManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.firefox.json'), 'utf8'));
 
-  assert.deepEqual(chromeManifest.permissions, ['storage']);
+  assert.deepEqual(chromeManifest.permissions, ['storage', 'activeTab']);
   assert.deepEqual(chromeManifest.optional_permissions, ['favicon']);
   assert.ok(Array.isArray(chromeManifest.web_accessible_resources));
   const faviconResource = chromeManifest.web_accessible_resources.find(
@@ -3641,7 +3641,7 @@ test('Manifest 权限与 web_accessible_resources：Chrome 将 favicon 放入 op
   assert.deepEqual(faviconResource.matches, ['http://*/*', 'https://*/*']);
   assert.equal(faviconResource.use_dynamic_url, true, '必须启用 use_dynamic_url 防止扩展指纹识别');
 
-  assert.deepEqual(firefoxManifest.permissions, ['storage']);
+  assert.deepEqual(firefoxManifest.permissions, ['storage', 'activeTab']);
   assert.equal(firefoxManifest.optional_permissions, undefined);
   assert.equal(firefoxManifest.web_accessible_resources, undefined);
 });
@@ -5612,6 +5612,164 @@ test('panel.js：优化后的 scoreShortcutItem 与 filterAndRankItems 在各层
     const expected = refFilterAndRank(dataset, q);
     assert.deepEqual(actual, expected, `filterAndRankItems mismatch for query=${JSON.stringify(q)}`);
   }
+});
+
+test('panel.resolveCurrentPageCapture：校验 http/https、空标题回退域名、40 字符截断并拒绝受限协议', () => {
+  const protocol = require(path.join(ROOT, 'shared/protocol.js'));
+  const panelMod = require(path.join(ROOT, 'shared/panel.js'));
+
+  const valid = panelMod.resolveCurrentPageCapture(
+    { title: '  GitHub - QuickLaunch  ', url: 'https://github.com/symudo/quicklaunch-dock' },
+    protocol
+  );
+  assert.equal(valid.capturable, true);
+  assert.equal(valid.name, 'GitHub - QuickLaunch');
+  assert.equal(valid.url, 'https://github.com/symudo/quicklaunch-dock');
+  assert.equal(valid.host, 'github.com');
+
+  const emptyTitle = panelMod.resolveCurrentPageCapture(
+    { title: '   ', url: 'https://docs.example.com/guide' },
+    protocol
+  );
+  assert.equal(emptyTitle.capturable, true);
+  assert.equal(emptyTitle.name, 'docs.example.com');
+
+  const longTitle = panelMod.resolveCurrentPageCapture(
+    { title: 'A'.repeat(60), url: 'https://example.com/long' },
+    protocol
+  );
+  assert.equal(longTitle.capturable, true);
+  assert.equal(longTitle.name.length, 40);
+
+  for (const badUrl of ['chrome://extensions', 'about:blank', 'javascript:alert(1)', 'vscode://file/tmp', '']) {
+    const res = panelMod.resolveCurrentPageCapture({ title: 'Bad', url: badUrl }, protocol);
+    assert.equal(res.capturable, false, '应拒绝非网页地址: ' + badUrl);
+    assert.ok(res.reason.length > 0);
+  }
+});
+
+test('当前页捕获：init() 非阻塞首帧渲染、顶栏不新增拥挤按钮、支持 SPA 实时保存与表单重复提示', async () => {
+  const { mockChrome } = createMockChrome();
+  const { doc, win } = createMiniDom();
+
+  const ctx = {
+    chrome: mockChrome,
+    document: doc,
+    window: win,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    Set,
+    Array,
+    Object,
+    Number,
+    Math,
+    Promise,
+    Error,
+    console
+  };
+  ctx.globalThis = ctx;
+  ctx.self = ctx;
+  ctx.top = ctx;
+
+  for (const rel of ['shared/protocol.js', 'shared/reg-parser.js', 'shared/store.js', 'shared/styles.js', 'shared/panel.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), ctx, { filename: rel });
+  }
+
+  // 1. 验证 init() 不会等待慢速 getCurrentPage()，首帧立即完成渲染
+  let resolveSlowPage = null;
+  const slowPagePromise = new Promise((resolve) => {
+    resolveSlowPage = resolve;
+  });
+  let slowReady = false;
+  const slowContainer = doc.createElement('div');
+  const slowApi = ctx.QLDock.mountPanel(slowContainer, {
+    mode: 'popup',
+    getCurrentPage: () => slowPagePromise,
+    onReady() {
+      slowReady = true;
+    }
+  });
+  const findByAction = (root, action) =>
+    root.querySelectorAll('button').find((b) => b.getAttribute('data-action') === action) || null;
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(slowReady, true, 'init() 不应被挂起的 getCurrentPage() 阻塞首帧渲染');
+  const slowCaptureBtn = findByAction(slowContainer, 'capture-current-page');
+  assert.ok(slowCaptureBtn, '空态应展示保存当前页按钮');
+  assert.equal(slowCaptureBtn.disabled, false);
+
+  // 异步回填受限页面后自动禁用并设置提示文案
+  resolveSlowPage({ title: 'Extensions', url: 'chrome://extensions' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(slowCaptureBtn.disabled, true);
+  assert.match(slowCaptureBtn.title, /http\/https/);
+  slowApi.destroy();
+
+  // 2. 验证 336px 顶栏不添加捕获按钮，空态与列表底部栏使用线性图标，支持 SPA 路由切换实时保存与表单填入/重复提示
+  let livePage = { title: 'Home Page', url: 'https://spa.example.com/home' };
+  const dockContainer = doc.createElement('div');
+  const dockApi = ctx.QLDock.mountPanel(dockContainer, {
+    mode: 'dock',
+    getCurrentPage: () => livePage
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const header = dockContainer.querySelector('.ql-header');
+  assert.equal(findByAction(header, 'capture-current-page'), null, '顶栏不应塞入保存当前页按钮');
+
+  const emptyBox = dockContainer.querySelector('.ql-empty');
+  const emptyCaptureBtn = findByAction(emptyBox, 'capture-current-page');
+  assert.ok(emptyCaptureBtn, '空态应有保存当前页按钮');
+  assert.ok(emptyCaptureBtn.querySelector('.ql-sym-icon'), '应使用 createSymbolicIcon 线性图标');
+
+  // 点击空态保存当前页 -> 切换到列表视图并出现紧凑底部栏
+  emptyCaptureBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  let saved = (await ctx.QLDock.store.loadAll()).items;
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].name, 'Home Page');
+  assert.equal(saved[0].url, 'https://spa.example.com/home');
+
+  const footerBar = dockContainer.querySelector('.ql-list-footer');
+  assert.ok(footerBar, '非空列表应渲染紧凑底部操作栏');
+  const footerCaptureBtn = findByAction(footerBar, 'capture-current-page');
+  assert.ok(footerCaptureBtn, '底部操作栏应包含保存当前页按钮');
+
+  // 模拟 SPA 路由切换，点击底部保存当前页应实时捕获新路由
+  livePage = { title: 'Dashboard - SPA', url: 'https://spa.example.com/dashboard' };
+  footerCaptureBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  saved = (await ctx.QLDock.store.loadAll()).items;
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1].name, 'Dashboard - SPA');
+  assert.equal(saved[1].url, 'https://spa.example.com/dashboard');
+
+  // 重复保存同一页面不新增条目
+  footerCaptureBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  saved = (await ctx.QLDock.store.loadAll()).items;
+  assert.equal(saved.length, 2);
+
+  // 打开新增表单，点击「填入当前页」应自动填入并显示重复链接警告徽章
+  const addBtn = dockContainer.querySelectorAll('.ql-icon-btn').find((b) => b.classList.contains('is-primary'));
+  addBtn.click();
+  await new Promise((r) => setTimeout(r, 30));
+  const fillBtn = findByAction(dockContainer, 'fill-current-page');
+  assert.ok(fillBtn, '新增表单应包含填入当前页按钮');
+  fillBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  const formEl = dockContainer.querySelector('.ql-form');
+  const inputs = formEl.querySelectorAll('.ql-input');
+  assert.equal(inputs[0].value, 'Dashboard - SPA');
+  assert.equal(inputs[1].value, 'https://spa.example.com/dashboard');
+  const dupBadge = dockContainer.querySelectorAll('.ql-badge-tag').find((b) => b.classList.contains('is-warn'));
+  assert.ok(dupBadge, '已存在的 URL 应展示重复警告徽章');
+  assert.equal(dupBadge.textContent, '已存在相同链接');
+
+  dockApi.destroy();
 });
 
 test('panel.js：frecency 频率加成、时间衰减、跨层级上界约束与空查询保持手动顺序', () => {

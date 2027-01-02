@@ -34,6 +34,9 @@
       --ql-danger-hover: #c01c28;
       --ql-danger-soft: rgba(224, 27, 36, 0.12);
 
+      --ql-warn: #9c6500;
+      --ql-warn-soft: rgba(229, 165, 10, 0.18);
+
       --ql-switch-bg: rgba(0, 0, 0, 0.18);
       --ql-switch-knob: #ffffff;
 
@@ -101,6 +104,9 @@
         --ql-danger-hover: #ff6247;
         --ql-danger-soft: rgba(255, 123, 99, 0.18);
 
+        --ql-warn: #f8e45c;
+        --ql-warn-soft: rgba(248, 228, 92, 0.18);
+
         --ql-switch-bg: rgba(255, 255, 255, 0.20);
         --ql-switch-knob: #ffffff;
 
@@ -147,6 +153,9 @@
       --ql-danger: #ff7b63;
       --ql-danger-hover: #ff6247;
       --ql-danger-soft: rgba(255, 123, 99, 0.18);
+
+      --ql-warn: #f8e45c;
+      --ql-warn-soft: rgba(248, 228, 92, 0.18);
 
       --ql-switch-bg: rgba(255, 255, 255, 0.20);
       --ql-switch-knob: #ffffff;
@@ -974,6 +983,11 @@
       color: var(--ql-danger);
     }
 
+    .ql-badge-tag.is-warn {
+      background: var(--ql-warn-soft);
+      color: var(--ql-warn);
+    }
+
     .ql-error-text {
       font-size: 11.5px;
       color: var(--ql-danger);
@@ -1301,6 +1315,33 @@
       flex-wrap: wrap;
       gap: 6px;
       align-items: center;
+    }
+
+    /* Compact Current-Page Footer Bar */
+    .ql-list-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--headerbar-bg);
+      border-top: 1px solid var(--ql-hairline);
+      flex-shrink: 0;
+    }
+
+    .ql-list-footer-meta {
+      min-width: 0;
+      flex: 1;
+      font-size: 11.5px;
+      color: var(--ql-text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .ql-btn .ql-sym-icon {
+      width: 14px;
+      height: 14px;
     }
 
     /* Adwaita Dark Bottom-Center Pill Toast */

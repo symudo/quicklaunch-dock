@@ -130,6 +130,9 @@
     ],
     backup: [
       { tag: 'path', attrs: { d: 'M2.5 9.8v2.5a1.2 1.2 0 0 0 1.2 1.2h8.6a1.2 1.2 0 0 0 1.2-1.2V9.8M8 2.5v7.2M5.2 6.9L8 9.7l2.8-2.8' } }
+    ],
+    bookmark: [
+      { tag: 'path', attrs: { d: 'M4 2.5h8a1 1 0 0 1 1 1v10.2l-5-3.2-5 3.2V3.5a1 1 0 0 1 1-1z' } }
     ]
   };
 
@@ -289,6 +292,36 @@
     } catch (_) {
       return null;
     }
+  }
+
+  function resolveCurrentPageCapture(rawPage, protocol) {
+    const unsupportedReason = '当前页面不支持保存（仅支持 http/https 网页）';
+    if (!rawPage || typeof rawPage !== 'object' || !protocol || typeof protocol.validateUrl !== 'function') {
+      return { capturable: false, name: '', url: '', host: '', reason: unsupportedReason };
+    }
+    const rawUrl = typeof rawPage.url === 'string' ? rawPage.url.trim() : '';
+    if (!rawUrl) {
+      return { capturable: false, name: '', url: '', host: '', reason: unsupportedReason };
+    }
+    const check = protocol.validateUrl(rawUrl);
+    if (!check.valid || check.kind !== 'web') {
+      return { capturable: false, name: '', url: '', host: '', reason: unsupportedReason };
+    }
+    let host = '';
+    try {
+      host = new URL(check.url).hostname || '';
+    } catch (_) {
+      return { capturable: false, name: '', url: '', host: '', reason: unsupportedReason };
+    }
+    const rawTitle = typeof rawPage.title === 'string' ? rawPage.title.trim() : '';
+    const name = (rawTitle || host || check.url).slice(0, 40);
+    return {
+      capturable: true,
+      name,
+      url: check.url,
+      host,
+      reason: ''
+    };
   }
 
   function applyLetterBadge(avatar, item, protocol) {
@@ -738,6 +771,20 @@
     let didPopupAutoFocus = false;
     let draggedItemId = null;
     let fileDragDepth = 0;
+    const canCaptureCurrentPage = mode !== 'tab' && typeof opts.getCurrentPage === 'function';
+    let currentPageState = {
+      resolved: false,
+      capturable: false,
+      name: '',
+      url: '',
+      host: '',
+      reason: '当前页面不支持保存（仅支持 http/https 网页）'
+    };
+    let pageResolveSeq = 0;
+    let isDestroyed = false;
+    let captureBtnRefs = [];
+    let footerMetaRef = null;
+    let formFillMetaRef = null;
 
     const panelClass =
       'ql-panel' + (mode === 'popup' ? ' is-popup' : mode === 'tab' ? ' is-tab' : '');
@@ -1105,6 +1152,120 @@
       if (!subtitleRef || state.view !== 'list') return;
       subtitleRef.textContent =
         state.items.length > 0 ? `共 ${state.items.length} 项快捷启动` : '快捷启动坞';
+    }
+
+    function syncCaptureControls() {
+      if (isDestroyed) return;
+      captureBtnRefs.forEach((entry) => {
+        const btn = entry.btn;
+        if (!currentPageState.resolved) {
+          btn.disabled = false;
+          btn.title = entry.defaultTitle;
+        } else if (currentPageState.capturable) {
+          btn.disabled = false;
+          btn.title = entry.defaultTitle + '：' + currentPageState.name;
+        } else {
+          btn.disabled = true;
+          btn.title = currentPageState.reason || '当前页面不支持保存（仅支持 http/https 网页）';
+        }
+      });
+      if (footerMetaRef) {
+        if (!currentPageState.resolved) {
+          footerMetaRef.textContent = '当前网页';
+          footerMetaRef.title = '';
+        } else if (currentPageState.capturable) {
+          footerMetaRef.textContent = currentPageState.host || currentPageState.name;
+          footerMetaRef.title = currentPageState.name + '\n' + currentPageState.url;
+        } else {
+          footerMetaRef.textContent = '当前页不支持保存';
+          footerMetaRef.title = currentPageState.reason;
+        }
+      }
+      if (formFillMetaRef) {
+        if (!currentPageState.resolved) {
+          formFillMetaRef.textContent = '快速填入当前浏览网页';
+        } else if (currentPageState.capturable) {
+          formFillMetaRef.textContent = '当前页：' + (currentPageState.host || currentPageState.name);
+        } else {
+          formFillMetaRef.textContent = '当前页面不支持保存（仅支持 http/https 网页）';
+        }
+      }
+    }
+
+    function registerCaptureButton(btn, defaultTitle) {
+      captureBtnRefs.push({ btn, defaultTitle });
+      return btn;
+    }
+
+    async function resolveLiveCurrentPage() {
+      if (!canCaptureCurrentPage) {
+        currentPageState = {
+          resolved: true,
+          capturable: false,
+          name: '',
+          url: '',
+          host: '',
+          reason: '当前页面不支持保存（仅支持 http/https 网页）'
+        };
+        syncCaptureControls();
+        return currentPageState;
+      }
+      const seq = ++pageResolveSeq;
+      let raw = null;
+      try {
+        raw = await Promise.resolve(opts.getCurrentPage());
+      } catch (_) {
+        raw = null;
+      }
+      const info = resolveCurrentPageCapture(raw, protocol);
+      if (isDestroyed || seq !== pageResolveSeq) {
+        return Object.assign({ resolved: true }, info);
+      }
+      currentPageState = Object.assign({ resolved: true }, info);
+      syncCaptureControls();
+      return currentPageState;
+    }
+
+    function refreshCurrentPageStateAsync() {
+      if (!canCaptureCurrentPage || isDestroyed) return;
+      const seq = ++pageResolveSeq;
+      Promise.resolve()
+        .then(() => opts.getCurrentPage())
+        .then(
+          (raw) => {
+            if (isDestroyed || seq !== pageResolveSeq) return;
+            currentPageState = Object.assign({ resolved: true }, resolveCurrentPageCapture(raw, protocol));
+            syncCaptureControls();
+          },
+          () => {
+            if (isDestroyed || seq !== pageResolveSeq) return;
+            currentPageState = Object.assign({ resolved: true }, resolveCurrentPageCapture(null, protocol));
+            syncCaptureControls();
+          }
+        );
+    }
+
+    async function handleSaveCurrentPage() {
+      const page = await resolveLiveCurrentPage();
+      if (!page.capturable) {
+        showToast(page.reason || '当前页面不支持保存');
+        return;
+      }
+      const duplicate = state.items.some((x) => x.url.toLowerCase() === page.url.toLowerCase());
+      if (duplicate) {
+        showToast('当前页面已在快捷方式列表中');
+        return;
+      }
+      const res = await store.addItem({
+        name: page.name,
+        url: page.url,
+        iconType: 'auto',
+        iconValue: ''
+      });
+      state.items = res.items;
+      clearStaleSearch();
+      refreshListInPlace();
+      showToast('已保存当前页：' + page.name);
     }
 
     function createThemeToggleButton() {
@@ -1505,6 +1666,25 @@
       mountToast(body);
 
       frag.appendChild(body);
+
+      if (canCaptureCurrentPage && hasSearchBarRendered) {
+        const footerBar = el('div', 'ql-list-footer');
+        const meta = el('span', 'ql-list-footer-meta', '当前网页');
+        footerMetaRef = meta;
+        const captureBtn = el('button', 'ql-btn is-sm');
+        captureBtn.type = 'button';
+        captureBtn.setAttribute('data-action', 'capture-current-page');
+        captureBtn.appendChild(createSymbolicIcon('bookmark', '🔖'));
+        captureBtn.appendChild(el('span', '', '保存当前页'));
+        captureBtn.addEventListener('click', () => {
+          runSafe(handleSaveCurrentPage);
+        });
+        registerCaptureButton(captureBtn, '一键保存当前页');
+        footerBar.appendChild(meta);
+        footerBar.appendChild(captureBtn);
+        frag.appendChild(footerBar);
+      }
+
       return frag;
     }
 
@@ -1564,6 +1744,19 @@
           state.editingId = null;
           render();
         });
+        btns.appendChild(addBtn);
+        if (canCaptureCurrentPage) {
+          const captureBtn = el('button', 'ql-btn');
+          captureBtn.type = 'button';
+          captureBtn.setAttribute('data-action', 'capture-current-page');
+          captureBtn.appendChild(createSymbolicIcon('bookmark', '🔖'));
+          captureBtn.appendChild(el('span', '', '保存当前页'));
+          captureBtn.addEventListener('click', () => {
+            runSafe(handleSaveCurrentPage);
+          });
+          registerCaptureButton(captureBtn, '一键保存当前页');
+          btns.appendChild(captureBtn);
+        }
         const regBtn = el('button', 'ql-btn', '导入 .reg');
         regBtn.type = 'button';
         regBtn.title = '导入 Windows 注册表 .reg 文件批量识别自定义协议';
@@ -1579,11 +1772,11 @@
             render();
           });
         });
-        btns.appendChild(addBtn);
         btns.appendChild(regBtn);
         btns.appendChild(sampleBtn);
         empty.appendChild(btns);
         host.appendChild(empty);
+        syncCaptureControls();
         return;
       }
 
@@ -1655,6 +1848,36 @@
       const form = el('form', 'ql-form');
 
       if (!existing) {
+        if (canCaptureCurrentPage) {
+          const fillBanner = el('div', 'ql-form-banner');
+          const fillMeta = el('span', 'ql-list-footer-meta', '快速填入当前浏览网页');
+          formFillMetaRef = fillMeta;
+          const fillBtn = el('button', 'ql-btn is-sm');
+          fillBtn.type = 'button';
+          fillBtn.setAttribute('data-action', 'fill-current-page');
+          fillBtn.appendChild(createSymbolicIcon('bookmark', '🔖'));
+          fillBtn.appendChild(el('span', '', '填入当前页'));
+          fillBtn.addEventListener('click', () => {
+            runSafe(async () => {
+              const page = await resolveLiveCurrentPage();
+              if (!page.capturable) {
+                showToast(page.reason || '当前页面不支持保存');
+                return;
+              }
+              formState.name = page.name;
+              formState.url = page.url;
+              nameInput.value = page.name;
+              urlInput.value = page.url;
+              updateUrlBadge();
+              showToast('已填入当前页面信息');
+            });
+          });
+          registerCaptureButton(fillBtn, '填入当前页标题与链接');
+          fillBanner.appendChild(fillMeta);
+          fillBanner.appendChild(fillBtn);
+          form.appendChild(fillBanner);
+        }
+
         const regBanner = el('div', 'ql-form-banner');
         regBanner.appendChild(el('span', '', '有导出的 .reg 注册表文件？可一键识别批量导入'));
         const regBtn = el('button', 'ql-btn is-sm', '导入 .reg');
@@ -1713,11 +1936,19 @@
         }
         const check = protocol.validateUrl(v);
         if (check.valid) {
-          schemeTag.classList.remove('ql-hidden', 'is-error');
-          schemeTag.textContent = check.kind === 'custom' ? `自定义协议 ${check.scheme}://` : '网页链接';
+          const isDuplicate = state.items.some(
+            (x) => (!existing || x.id !== existing.id) && x.url.toLowerCase() === check.url.toLowerCase()
+          );
+          schemeTag.classList.remove('ql-hidden', 'is-error', 'is-warn');
+          if (isDuplicate) {
+            schemeTag.classList.add('is-warn');
+            schemeTag.textContent = '已存在相同链接';
+          } else {
+            schemeTag.textContent = check.kind === 'custom' ? `自定义协议 ${check.scheme}://` : '网页链接';
+          }
           errorText.classList.add('ql-hidden');
         } else {
-          schemeTag.classList.remove('ql-hidden');
+          schemeTag.classList.remove('ql-hidden', 'is-warn');
           schemeTag.classList.add('is-error');
           schemeTag.textContent = '格式有误';
           errorText.textContent = check.reason;
@@ -2543,6 +2774,9 @@
       layoutBtnRef = null;
       themeBtnRef = null;
       subtitleRef = null;
+      captureBtnRefs = [];
+      footerMetaRef = null;
+      formFillMetaRef = null;
       panel.textContent = '';
       panel.appendChild(renderHeader());
       if (state.view === 'form') {
@@ -2553,6 +2787,10 @@
         panel.appendChild(renderRegImportView());
       } else {
         panel.appendChild(renderListView());
+      }
+      syncCaptureControls();
+      if (state.view === 'form' && !state.editingId) {
+        refreshCurrentPageStateAsync();
       }
       notifyLock();
       notifyRender();
@@ -2636,6 +2874,7 @@
         if (typeof opts.onReady === 'function') {
           opts.onReady();
         }
+        refreshCurrentPageStateAsync();
         if (mode === 'popup' && !didPopupAutoFocus && searchInputRef) {
           didPopupAutoFocus = true;
           setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
@@ -2699,6 +2938,8 @@
       focusPrimary,
       canDismissOnEscape,
       destroy() {
+        isDestroyed = true;
+        pageResolveSeq += 1;
         unsubscribe();
         panel.removeEventListener('keydown', onPanelKeydown);
         window.removeEventListener('dragend', resetFileDragOverlay);
@@ -2715,6 +2956,7 @@
   global.QLDock = global.QLDock || {};
   global.QLDock.mountPanel = mountPanel;
   global.QLDock.resolveAutoFaviconUrl = resolveAutoFaviconUrl;
+  global.QLDock.resolveCurrentPageCapture = resolveCurrentPageCapture;
   global.QLDock.supportsOptionalFaviconSetting = supportsOptionalFaviconSetting;
   global.QLDock.computeFrecencyBonus = computeFrecencyBonus;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
@@ -2726,6 +2968,7 @@
     module.exports = {
       mountPanel,
       resolveAutoFaviconUrl,
+      resolveCurrentPageCapture,
       supportsOptionalFaviconSetting,
       computeFrecencyBonus,
       scoreShortcutItem,
