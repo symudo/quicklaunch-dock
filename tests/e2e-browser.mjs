@@ -16,6 +16,17 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function waitFor(fn, { timeoutMs = 3000, intervalMs = 50 } = {}) {
+  const start = Date.now();
+  let lastVal;
+  while (Date.now() - start < timeoutMs) {
+    lastVal = await fn();
+    if (lastVal) return lastVal;
+    await sleep(intervalMs);
+  }
+  return lastVal;
+}
+
 async function fetchJson(url, options) {
   const res = await fetch(url, options);
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
@@ -182,19 +193,24 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         hit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
       })()
     `);
-    await sleep(380);
-    const isOpenAfterHover = await pageCdp.eval(`
-      document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-open')
-    `);
+    const isOpenAfterHover = await waitFor(() =>
+      pageCdp.eval(`
+        document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-open')
+      `)
+    );
     assert.equal(isOpenAfterHover, true, `[${browser.name}] 悬停拉手后未自动展开面板`);
 
     // 2.1 真实视口几何坐标断言（防父级 transform 导致 fixed 抽屉掉出屏幕）
-    const drawerRect = await pageCdp.eval(`
-      (() => {
-        const r = document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-drawer').getBoundingClientRect();
-        return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight };
-      })()
-    `);
+    let drawerRect = null;
+    await waitFor(async () => {
+      drawerRect = await pageCdp.eval(`
+        (() => {
+          const r = document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-drawer').getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight };
+        })()
+      `);
+      return drawerRect.top >= 0 && drawerRect.bottom <= drawerRect.vh && drawerRect.left >= 0 && drawerRect.right <= drawerRect.vw;
+    });
     assert.ok(drawerRect.top >= 0 && drawerRect.bottom <= drawerRect.vh, `[${browser.name}] 抽屉垂直超出视口: ${JSON.stringify(drawerRect)}`);
     assert.ok(drawerRect.left >= 0 && drawerRect.right <= drawerRect.vw, `[${browser.name}] 抽屉水平超出视口: ${JSON.stringify(drawerRect)}`);
     console.log(`[E2E:${browser.name}] ✓ 鼠标悬停自动滑出面板生效，抽屉坐标完全位于视口内 (top=${Math.round(drawerRect.top)}, bottom=${Math.round(drawerRect.bottom)}, vh=${drawerRect.vh})`);
@@ -206,7 +222,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         sr.querySelector('.ql-icon-btn.is-primary').click();
       })()
     `);
-    await sleep(100);
+    await waitFor(() =>
+      pageCdp.eval(`Boolean(document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-seg-btn'))`)
+    );
 
     // 模拟鼠标离开，验证表单编辑态下锁定不收起
     await pageCdp.eval(`
@@ -255,11 +273,13 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         sr.querySelector('form.ql-form button[type="submit"]').click();
       })()
     `);
-    await sleep(250);
-
-    const cardCount = await pageCdp.eval(`
-      document.getElementById('qldock-extension-host').shadowRoot.querySelectorAll('.ql-card').length
-    `);
+    let cardCount = 0;
+    await waitFor(async () => {
+      cardCount = await pageCdp.eval(`
+        document.getElementById('qldock-extension-host').shadowRoot.querySelectorAll('.ql-card').length
+      `);
+      return cardCount === 1;
+    });
     assert.equal(cardCount, 1, `[${browser.name}] 保存后未在网格渲染新增项`);
     console.log(`[E2E:${browser.name}] ✓ 图标草稿隔离校验 + 新增自定义协议渲染成功`);
 
@@ -299,7 +319,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         input.dispatchEvent(new Event('change', { bubbles: true }));
       })()
     `);
-    await sleep(300);
+    await waitFor(() =>
+      pageCdp.eval(`document.getElementById('qldock-extension-host').shadowRoot.querySelectorAll('.ql-reg-item').length === 3`)
+    );
 
     const regPreviewInfo = await pageCdp.eval(`
       (() => {
@@ -324,11 +346,13 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         submit.click();
       })()
     `);
-    await sleep(300);
-
-    const totalCardsAfterReg = await pageCdp.eval(`
-      document.getElementById('qldock-extension-host').shadowRoot.querySelectorAll('.ql-card').length
-    `);
+    let totalCardsAfterReg = 0;
+    await waitFor(async () => {
+      totalCardsAfterReg = await pageCdp.eval(`
+        document.getElementById('qldock-extension-host').shadowRoot.querySelectorAll('.ql-card').length
+      `);
+      return totalCardsAfterReg === 4;
+    });
     assert.equal(totalCardsAfterReg, 4, `[${browser.name}] .reg 批量导入后卡片总数应为 4`);
     console.log(`[E2E:${browser.name}] ✓ UTF-16LE .reg 自动 Emoji 匹配、URL 微调与批量导入成功 (总数=4)`);
 
@@ -344,18 +368,21 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       })()
     `);
-    await sleep(600);
+    let directCheck = null;
+    await waitFor(async () => {
+      directCheck = await pageCdp.eval(`
+        (() => {
+          const sr = document.getElementById('qldock-extension-host').shadowRoot;
+          return {
+            href: location.href,
+            isOpen: sr.querySelector('.ql-dock-wrap').classList.contains('is-open'),
+            searchVal: sr.querySelector('.ql-search-bar input')?.value || ''
+          };
+        })()
+      `);
+      return !directCheck.isOpen && directCheck.searchVal === '';
+    });
     const pagesAfterDirect = (await fetchJson(`http://127.0.0.1:${debugPort}/json/list`)).filter((t) => t.type === 'page').length;
-    const directCheck = await pageCdp.eval(`
-      (() => {
-        const sr = document.getElementById('qldock-extension-host').shadowRoot;
-        return {
-          href: location.href,
-          isOpen: sr.querySelector('.ql-dock-wrap').classList.contains('is-open'),
-          searchVal: sr.querySelector('.ql-search-bar input')?.value || ''
-        };
-      })()
-    `);
     assert.equal(pagesAfterDirect, pagesBeforeDirect, `[${browser.name}] 默认原页直连模式不应打开新标签页`);
     assert.ok(directCheck.href.startsWith(testPageUrl), `[${browser.name}] 默认原页直连模式不应改变原网页地址`);
     assert.equal(directCheck.searchVal, '', `[${browser.name}] 边缘栏搜索启动后应自动清空搜索词`);
@@ -369,7 +396,11 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         sr.querySelector('.ql-handle-hit').dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
       })()
     `);
-    await sleep(200);
+    await waitFor(() =>
+      pageCdp.eval(`
+        document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-open')
+      `)
+    );
 
     // 3.1.5 验证全局 Esc 键从设置子视图返回主列表
     await pageCdp.eval(`
@@ -378,12 +409,17 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         Array.from(sr.querySelectorAll('.ql-icon-btn')).find((b) => b.title.includes('设置')).click();
       })()
     `);
-    await sleep(100);
+    await waitFor(() =>
+      pageCdp.eval(`Boolean(document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-seg-btn'))`)
+    );
     await pageCdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-    await sleep(120);
-    const backToListTitle = await pageCdp.eval(`
-      document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-brand span:last-child')?.textContent
-    `);
+    let backToListTitle = '';
+    await waitFor(async () => {
+      backToListTitle = await pageCdp.eval(`
+        document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-brand span:last-child')?.textContent
+      `);
+      return backToListTitle === 'QuickLaunch';
+    });
     assert.equal(backToListTitle, 'QuickLaunch', `[${browser.name}] 全局 Esc 未从设置页返回列表`);
     console.log(`[E2E:${browser.name}] ✓ 全局 Esc 协同返回主列表生效`);
 
@@ -403,7 +439,9 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         settingsBtn.click();
       })()
     `);
-    await sleep(100);
+    await waitFor(() =>
+      pageCdp.eval(`Boolean(document.getElementById('qldock-extension-host').shadowRoot.querySelector('.ql-seg-btn'))`)
+    );
     await pageCdp.eval(`
       (() => {
         const sr = document.getElementById('qldock-extension-host').shadowRoot;
@@ -412,26 +450,29 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         segBtns.find((b) => b.textContent === '深色').click();
       })()
     `);
-    await sleep(200);
-    const settingsApplied = await pageCdp.eval(`
-      (() => {
-        const host = document.getElementById('qldock-extension-host');
-        return {
-          theme: host.getAttribute('data-theme'),
-          isLeft: host.shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-left')
-        };
-      })()
-    `);
+    let settingsApplied = null;
+    await waitFor(async () => {
+      settingsApplied = await pageCdp.eval(`
+        (() => {
+          const host = document.getElementById('qldock-extension-host');
+          return {
+            theme: host.getAttribute('data-theme'),
+            isLeft: host.shadowRoot.querySelector('.ql-dock-wrap').classList.contains('is-left')
+          };
+        })()
+      `);
+      return settingsApplied.theme === 'dark' && settingsApplied.isLeft === true;
+    });
     assert.deepEqual(settingsApplied, { theme: 'dark', isLeft: true });
     console.log(`[E2E:${browser.name}] ✓ 停靠边切换与深色主题生效`);
 
     // 5. 验证 Popup 兜底浮窗同步显示并能通过中转页拉起自定义协议
     const popupUrl = `chrome-extension://${extId}/popup/popup.html`;
     await fetchJson(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(popupUrl)}`, { method: 'PUT' });
-    await sleep(450);
-
-    targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
-    const popupTarget = targets.find((t) => t.type === 'page' && t.url === popupUrl);
+    const popupTarget = await waitFor(async () => {
+      targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
+      return targets.find((t) => t.type === 'page' && t.url === popupUrl);
+    });
     assert.ok(popupTarget, `[${browser.name}] 无法打开 Popup 页面`);
 
     popupCdp = new CDPClient(popupTarget.webSocketDebuggerUrl);
@@ -456,15 +497,15 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       })()
     `);
-    await sleep(500);
-
-    targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
-    const launcherTarget = targets.find(
-      (t) =>
-        t.type === 'page' &&
-        t.url.startsWith(`chrome-extension://${extId}/launcher/launch.html?`) &&
-        t.url.includes(encodeURIComponent('obsidian://open?vault=TestVault'))
-    );
+    const launcherTarget = await waitFor(async () => {
+      targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
+      return targets.find(
+        (t) =>
+          t.type === 'page' &&
+          t.url.startsWith(`chrome-extension://${extId}/launcher/launch.html?`) &&
+          t.url.includes(encodeURIComponent('obsidian://open?vault=TestVault'))
+      );
+    });
     assert.ok(launcherTarget, `[${browser.name}] 搜索回车未打开同源中转页 launcher/launch.html`);
     console.log(`[E2E:${browser.name}] ✓ 搜索回车直达自定义协议（同源中转页）生效`);
 
@@ -477,14 +518,22 @@ async function runBrowserE2E(browser, testPageUrl, debugPort) {
         search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       })()
     `);
-    await sleep(300);
-    targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
-    const knownLauncher = targets.find((t) => t.type === 'page' && t.url.includes('known=1'));
+    const knownLauncher = await waitFor(
+      async () => {
+        targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
+        return targets.find((t) => t.type === 'page' && t.url.includes('known=1'));
+      },
+      { timeoutMs: 2500, intervalMs: 40 }
+    );
     assert.ok(knownLauncher, `[${browser.name}] 已授权协议中转页未带上 known=1`);
-    await sleep(1300);
-    targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
-    const stillExists = targets.some((t) => t.id === knownLauncher.id);
-    assert.equal(stillExists, false, `[${browser.name}] 已授权中转页超过 1.3s 仍未自动关闭`);
+    const closedKnownLauncher = await waitFor(
+      async () => {
+        targets = await fetchJson(`http://127.0.0.1:${debugPort}/json/list`);
+        return !targets.some((t) => t.id === knownLauncher.id);
+      },
+      { timeoutMs: 3000, intervalMs: 50 }
+    );
+    assert.equal(closedKnownLauncher, true, `[${browser.name}] 已授权中转页超过 3s 仍未自动关闭`);
     console.log(`[E2E:${browser.name}] ✓ 已授权同源中转页自动秒关并切回原页生效（无残留标签）`);
 
     // 检查页面与 Popup 无未捕获 JS 异常

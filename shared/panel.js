@@ -2,12 +2,176 @@
   'use strict';
 
   const QUICK_EMOJIS = ['💻', '📝', '🎮', '💬', '🎵', '📂', '⚡', '🔧', '🌐', '📧'];
+  const FORM_DRAFT_STORAGE_PREFIX = 'qldock_form_draft_v1_';
+  const FORM_DRAFT_TTL_MS = 10 * 60 * 1000;
+
+  function normalizeFormDraft(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const iconType =
+      raw.iconType === 'emoji' || raw.iconType === 'image' || raw.iconType === 'auto'
+        ? raw.iconType
+        : 'auto';
+    const rawIconDraft = raw.iconDraft && typeof raw.iconDraft === 'object' ? raw.iconDraft : {};
+    return {
+      name: typeof raw.name === 'string' ? raw.name : '',
+      url: typeof raw.url === 'string' ? raw.url : '',
+      iconType,
+      iconDraft: {
+        emoji: typeof rawIconDraft.emoji === 'string' ? rawIconDraft.emoji : '',
+        image: typeof rawIconDraft.image === 'string' ? rawIconDraft.image : ''
+      }
+    };
+  }
+
+  function pruneExpiredFormDrafts(storage, now) {
+    if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') return;
+    const current = typeof now === 'number' ? now : Date.now();
+    const expiredKeys = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (typeof key !== 'string' || !key.startsWith(FORM_DRAFT_STORAGE_PREFIX)) continue;
+      let isExpired = false;
+      try {
+        const parsed = JSON.parse(storage.getItem(key));
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          typeof parsed.createdAt !== 'number' ||
+          !Number.isFinite(parsed.createdAt) ||
+          current - parsed.createdAt > FORM_DRAFT_TTL_MS
+        ) {
+          isExpired = true;
+        }
+      } catch (_) {
+        isExpired = true;
+      }
+      if (isExpired) {
+        expiredKeys.push(key);
+      }
+    }
+    for (let i = 0; i < expiredKeys.length; i++) {
+      try {
+        storage.removeItem(expiredKeys[i]);
+      } catch (_) {
+        // 忽略单个键清理异常
+      }
+    }
+  }
+
+  function saveFormDraftToStorage(draft) {
+    const normalized = normalizeFormDraft(draft);
+    if (!normalized) return null;
+    try {
+      const storage = global.localStorage;
+      if (!storage || typeof storage.setItem !== 'function') return null;
+      const now = Date.now();
+      pruneExpiredFormDrafts(storage, now);
+      const draftId = now.toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+      storage.setItem(
+        FORM_DRAFT_STORAGE_PREFIX + draftId,
+        JSON.stringify(Object.assign({ createdAt: now }, normalized))
+      );
+      return draftId;
+    } catch (_) {
+      return null;
+    }
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
+  }
+
+  const SYMBOLIC_ICON_PATHS = {
+    sun: [
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '3' } },
+      { tag: 'path', attrs: { d: 'M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1' } }
+    ],
+    moon: [
+      { tag: 'path', attrs: { d: 'M13.2 9.9A5.6 5.6 0 0 1 6.1 2.8a5.8 5.8 0 1 0 7.1 7.1z' } }
+    ],
+    back: [
+      { tag: 'path', attrs: { d: 'M10 3.2L5.2 8 10 12.8' } }
+    ],
+    pin: [
+      { tag: 'path', attrs: { d: 'M5.5 2.5h5l-.8 3.6 2 1.9v1.2H4.3V8l2-1.9-.8-3.6zM8 9.2v4.3' } }
+    ],
+    settings: [
+      { tag: 'path', attrs: { d: 'M2.2 4.5h3.2M9.4 4.5h4.4M2.2 11.5h6.4M12.6 11.5h1.2' } },
+      { tag: 'circle', attrs: { cx: '7.4', cy: '4.5', r: '1.8' } },
+      { tag: 'circle', attrs: { cx: '10.6', cy: '11.5', r: '1.8' } }
+    ],
+    plus: [
+      { tag: 'path', attrs: { d: 'M8 3.2v9.6M3.2 8h9.6' } }
+    ],
+    dock: [
+      { tag: 'rect', attrs: { x: '2', y: '2.5', width: '12', height: '11', rx: '2' } },
+      { tag: 'path', attrs: { d: 'M10.5 2.5v11' } }
+    ],
+    hover: [
+      { tag: 'path', attrs: { d: 'M3.5 2.5l8.8 4.4-3.7 1.3-1.3 3.7-3.8-9.4z' } }
+    ],
+    palette: [
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+      { tag: 'path', attrs: { d: 'M8 2.5v11a5.5 5.5 0 0 0 0-11z', fill: 'currentColor', stroke: 'none' } }
+    ],
+    globe: [
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+      { tag: 'path', attrs: { d: 'M2.7 8h10.6M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5z' } }
+    ],
+    link: [
+      { tag: 'path', attrs: { d: 'M6.5 9.5l3-3M5.3 11.4l-1 1a2.5 2.5 0 0 1-3.5-3.5l1.6-1.6a2.5 2.5 0 0 1 3.5 0M10.7 4.6l1-1a2.5 2.5 0 0 1 3.5 3.5l-1.6 1.6a2.5 2.5 0 0 1-3.5 0' } }
+    ],
+    eye: [
+      { tag: 'path', attrs: { d: 'M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4z' } },
+      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '1.8' } }
+    ],
+    backup: [
+      { tag: 'path', attrs: { d: 'M2.5 9.8v2.5a1.2 1.2 0 0 0 1.2 1.2h8.6a1.2 1.2 0 0 0 1.2-1.2V9.8M8 2.5v7.2M5.2 6.9L8 9.7l2.8-2.8' } }
+    ]
+  };
+
+  function createSymbolicIcon(name, fallbackText) {
+    if (typeof document.createElementNS === 'function' && SYMBOLIC_ICON_PATHS[name]) {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'ql-sym-icon');
+      svg.setAttribute('viewBox', '0 0 16 16');
+      svg.setAttribute('width', '16');
+      svg.setAttribute('height', '16');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.5');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('aria-hidden', 'true');
+      SYMBOLIC_ICON_PATHS[name].forEach((shape) => {
+        const node = document.createElementNS(ns, shape.tag);
+        Object.keys(shape.attrs).forEach((k) => {
+          node.setAttribute(k, shape.attrs[k]);
+        });
+        svg.appendChild(node);
+      });
+      return svg;
+    }
+    const span = el('span', 'ql-sym-icon', fallbackText || '');
+    span.setAttribute('aria-hidden', 'true');
+    return span;
+  }
+
+  function isDarkEffective(theme) {
+    if (theme === 'dark') return true;
+    if (theme === 'light') return false;
+    try {
+      return Boolean(
+        typeof global.matchMedia === 'function' &&
+          global.matchMedia('(prefers-color-scheme: dark)').matches
+      );
+    } catch (_) {
+      return false;
+    }
   }
 
   function resizeImageToDataUrl(file, maxSize) {
@@ -59,23 +223,24 @@
     }
   }
 
-  function supportsOptionalFaviconSetting(runtime, permissionsApi) {
-    const rt =
-      runtime !== undefined
-        ? runtime
-        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+  function hasDirectFaviconPermissionApi(permissionsApi) {
     const perms =
       permissionsApi !== undefined
         ? permissionsApi
         : (global.chrome && global.chrome.permissions) || null;
-    if (!getFaviconManifestCapability(rt).optional) {
-      return false;
-    }
     return Boolean(
       perms &&
         typeof perms.contains === 'function' &&
         typeof perms.request === 'function'
     );
+  }
+
+  function supportsOptionalFaviconSetting(runtime) {
+    const rt =
+      runtime !== undefined
+        ? runtime
+        : (global.chrome && global.chrome.runtime) || (global.browser && global.browser.runtime) || null;
+    return getFaviconManifestCapability(rt).optional;
   }
 
   function resolveAutoFaviconUrl(rawUrl, protocol, runtime, options) {
@@ -229,43 +394,86 @@
     return boundaries;
   }
 
+  let dpBufA = new Int32Array(256);
+  let dpBufB = new Int32Array(256);
+
+  function ensureDpBuffers(size) {
+    if (dpBufA.length < size) {
+      let cap = dpBufA.length;
+      while (cap < size) cap *= 2;
+      dpBufA = new Int32Array(cap);
+      dpBufB = new Int32Array(cap);
+    }
+  }
+
+  function isSubsequence(text, query) {
+    const qLen = query.length;
+    const tLen = text.length;
+    if (qLen === 0) return true;
+    if (qLen > tLen) return false;
+    let qi = 0;
+    let qCh = query.charCodeAt(0);
+    for (let ti = 0; ti < tLen; ti++) {
+      if (text.charCodeAt(ti) === qCh) {
+        qi++;
+        if (qi === qLen) return true;
+        qCh = query.charCodeAt(qi);
+      }
+    }
+    return false;
+  }
+
   function findBestSubsequence(lowerText, compactQuery, boundaries, requireBoundary) {
     const m = compactQuery.length;
     const n = lowerText.length;
     if (m === 0 || m > n) return null;
 
-    let prevBest = new Array(n).fill(-1);
-    const firstCh = compactQuery[0];
+    ensureDpBuffers(n);
+    let prevBest = dpBufA;
+    let curBest = dpBufB;
+
+    const firstCh = compactQuery.charCodeAt(0);
+    let hasMatch = false;
     for (let i = 0; i < n; i++) {
-      if (lowerText[i] === firstCh && (!requireBoundary || boundaries[i])) {
+      if (lowerText.charCodeAt(i) === firstCh && (!requireBoundary || boundaries[i])) {
         prevBest[i] = i;
+        hasMatch = true;
+      } else {
+        prevBest[i] = -1;
       }
     }
+    if (!hasMatch) return null;
 
     for (let k = 1; k < m; k++) {
-      const ch = compactQuery[k];
-      const curBest = new Array(n).fill(-1);
+      const ch = compactQuery.charCodeAt(k);
       let prefixBest = -1;
+      hasMatch = false;
       for (let i = 0; i < n; i++) {
-        if (lowerText[i] === ch) {
+        let val = -1;
+        if (lowerText.charCodeAt(i) === ch) {
           if (requireBoundary) {
-            let bestStart = -1;
             if (i > 0 && prevBest[i - 1] !== -1) {
-              bestStart = prevBest[i - 1];
+              val = prevBest[i - 1];
             }
-            if (boundaries[i] && prefixBest !== -1 && prefixBest > bestStart) {
-              bestStart = prefixBest;
+            if (boundaries[i] && prefixBest !== -1 && prefixBest > val) {
+              val = prefixBest;
             }
-            curBest[i] = bestStart;
           } else if (prefixBest !== -1) {
-            curBest[i] = prefixBest;
+            val = prefixBest;
+          }
+          if (val !== -1) {
+            hasMatch = true;
           }
         }
+        curBest[i] = val;
         if (prevBest[i] > prefixBest) {
           prefixBest = prevBest[i];
         }
       }
+      if (!hasMatch) return null;
+      const tmp = prevBest;
       prevBest = curBest;
+      curBest = tmp;
     }
 
     let bestSpan = Infinity;
@@ -311,6 +519,10 @@
     }
 
     const lowerText = trimmedText.toLowerCase();
+    if (!isSubsequence(lowerText, compactQuery)) {
+      return 0;
+    }
+
     const boundaries = computeWordBoundaries(trimmedText);
     const boundaryMatch = findBestSubsequence(lowerText, compactQuery, boundaries, true);
     if (boundaryMatch) {
@@ -391,9 +603,12 @@
     if (!compactQuery) return 0;
 
     const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
-    const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
-    const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
-    const baseScore = nameScore >= urlScore ? nameScore : urlScore;
+    let baseScore = nameScore;
+    if (nameScore < SEARCH_TIER_EXACT) {
+      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+      if (urlScore > baseScore) baseScore = urlScore;
+    }
     if (baseScore <= 0) return 0;
 
     const usageRecord = resolveUsageRecord(item, usageRecordOrMap);
@@ -416,9 +631,12 @@
       const item = items[i];
       if (!item) continue;
       const nameScore = scoreSearchField(item.name, normalizedQuery, compactQuery);
-      const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
-      const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
-      const baseScore = nameScore >= urlScore ? nameScore : urlScore;
+      let baseScore = nameScore;
+      if (nameScore < SEARCH_TIER_EXACT) {
+        const rawUrlScore = scoreSearchField(item.url, normalizedQuery, compactQuery);
+        const urlScore = rawUrlScore > 0 ? Math.max(1, rawUrlScore - SEARCH_URL_PENALTY) : 0;
+        if (urlScore > baseScore) baseScore = urlScore;
+      }
       if (baseScore > 0) {
         const usageRecord =
           hasUsageMap && typeof item.id === 'string' && Object.prototype.hasOwnProperty.call(usageMap, item.id)
@@ -442,13 +660,25 @@
     const regParser = global.QLDock.regParser;
     const MAX_REG_FILE_BYTES = 5 * 1024 * 1024;
 
+    const initialView =
+      opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list';
+    const initialEditingId =
+      initialView === 'form' &&
+      typeof opts.initialEditingId === 'string' &&
+      opts.initialEditingId.trim()
+        ? opts.initialEditingId.trim()
+        : null;
+    const initialFormDraft =
+      initialView === 'form' ? normalizeFormDraft(opts.initialFormDraft) : null;
+
     let state = {
       items: [],
       settings: Object.assign({}, store.DEFAULT_SETTINGS),
       faviconGranted: false,
       usage: {},
-      view: opts.initialView === 'settings' || opts.initialView === 'form' ? opts.initialView : 'list',
-      editingId: null,
+      view: initialView,
+      editingId: initialEditingId,
+      formDraft: initialFormDraft,
       confirmDelete: false,
       search: '',
       activeIndex: 0,
@@ -462,6 +692,8 @@
     let toastTimer = null;
     let itemsHostRef = null;
     let layoutBtnRef = null;
+    let themeBtnRef = null;
+    let subtitleRef = null;
     let searchInputRef = null;
     let hasSearchBarRendered = false;
     let didPopupAutoFocus = false;
@@ -653,21 +885,58 @@
       });
     }
 
-    function openInTabForFileAction(targetView) {
+    function openInTabForFileAction(targetView, handoff) {
       if (global.chrome && global.chrome.tabs && global.chrome.runtime && global.chrome.runtime.getURL) {
-        const url =
-          global.chrome.runtime.getURL('popup/popup.html') +
-          '?tab=1&view=' +
-          encodeURIComponent(targetView || 'settings');
+        const params = new URLSearchParams();
+        params.set('tab', '1');
+        params.set('view', targetView || 'settings');
+        if (handoff && typeof handoff === 'object') {
+          if (typeof handoff.editingId === 'string' && handoff.editingId.trim()) {
+            params.set('edit', handoff.editingId.trim());
+          }
+          if (handoff.draft && typeof handoff.draft === 'object') {
+            const draftId = saveFormDraftToStorage(handoff.draft);
+            if (draftId) {
+              params.set('draft', draftId);
+            }
+          }
+        }
+        const url = global.chrome.runtime.getURL('popup/popup.html') + '?' + params.toString();
         global.chrome.tabs.create({ url, active: true });
         return true;
       }
       return false;
     }
 
-    function triggerFilePicker(inputEl, targetView) {
+    function openSettingsTabViaBackground(targetView) {
+      return new Promise((resolve) => {
+        try {
+          if (!global.chrome || !global.chrome.runtime || typeof global.chrome.runtime.sendMessage !== 'function') {
+            resolve(false);
+            return;
+          }
+          global.chrome.runtime.sendMessage(
+            {
+              type: 'QLDOCK_OPEN_SETTINGS_TAB',
+              view: targetView || 'settings'
+            },
+            (resp) => {
+              if (global.chrome.runtime && global.chrome.runtime.lastError) {
+                resolve(false);
+                return;
+              }
+              resolve(Boolean(resp && resp.ok));
+            }
+          );
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    }
+
+    function triggerFilePicker(inputEl, targetView, handoff) {
       if (mode === 'popup') {
-        if (openInTabForFileAction(targetView)) {
+        if (openInTabForFileAction(targetView, handoff)) {
           return;
         }
       }
@@ -712,6 +981,12 @@
       }
     }
 
+    function notifyRender() {
+      if (typeof opts.onRender === 'function') {
+        opts.onRender();
+      }
+    }
+
     function showToast(msg) {
       state.toast = msg;
       renderToastOnly();
@@ -751,6 +1026,7 @@
       const cfg = options || {};
       state.view = 'list';
       state.editingId = null;
+      state.formDraft = null;
       state.confirmDelete = false;
       state.regDraft = null;
       if (cfg.resetActiveIndex) {
@@ -774,6 +1050,43 @@
       btn.setAttribute('aria-label', layoutLabel);
     }
 
+    function syncThemeButton(btn) {
+      if (!btn) return;
+      const darkNow = isDarkEffective(state.settings.theme);
+      const themeLabel = darkNow ? '切换为浅色主题' : '切换为深色主题';
+      btn.textContent = '';
+      btn.appendChild(createSymbolicIcon(darkNow ? 'sun' : 'moon', darkNow ? '☀' : '☾'));
+      btn.title = themeLabel;
+      btn.setAttribute('aria-label', themeLabel);
+      btn.setAttribute('aria-pressed', String(darkNow));
+    }
+
+    function syncSubtitle() {
+      if (!subtitleRef || state.view !== 'list') return;
+      subtitleRef.textContent =
+        state.items.length > 0 ? `共 ${state.items.length} 项快捷启动` : '快捷启动坞';
+    }
+
+    function createThemeToggleButton() {
+      const themeBtn = el('button', 'ql-icon-btn');
+      themeBtn.type = 'button';
+      themeBtn.setAttribute('data-role', 'theme-toggle');
+      syncThemeButton(themeBtn);
+      themeBtn.addEventListener('click', () => {
+        runSafe(async () => {
+          const nextTheme = isDarkEffective(state.settings.theme) ? 'light' : 'dark';
+          state.settings = await store.saveSettings({ theme: nextTheme });
+          notifySettings();
+          syncThemeButton(themeBtnRef);
+          if (state.view === 'settings') {
+            render();
+          }
+        });
+      });
+      themeBtnRef = themeBtn;
+      return themeBtn;
+    }
+
     function triggerDirectProtocolInPage(url) {
       const a = document.createElement('a');
       a.href = url;
@@ -787,7 +1100,7 @@
       a.remove();
     }
 
-    function finishAfterLaunch(item) {
+    function finishAfterLaunch(item, triggerEl) {
       state.activeIndex = 0;
       if (mode === 'dock' && !state.pinned && (state.search.trim() || state.searchFocused)) {
         state.search = '';
@@ -802,6 +1115,9 @@
         notifyLock();
       } else if (itemsHostRef) {
         syncActiveItem(false);
+      }
+      if (mode === 'dock' && !state.pinned && triggerEl && typeof triggerEl.blur === 'function') {
+        triggerEl.blur();
       }
       showToast('正在打开 ' + item.name + '...');
       if (typeof opts.onLaunched === 'function') {
@@ -830,7 +1146,7 @@
       } catch (_) {}
     }
 
-    async function handleLaunch(item) {
+    async function handleLaunch(item, triggerEl) {
       try {
         const check = protocol.validateUrl(item.url);
         if (!check.valid) {
@@ -841,12 +1157,12 @@
         if (check.kind === 'custom' && mode === 'dock' && state.settings.launchMode !== 'relay') {
           triggerDirectProtocolInPage(check.url);
           recordItemUsage(item);
-          finishAfterLaunch(item);
+          finishAfterLaunch(item, triggerEl);
           return;
         }
         await store.openLink(item);
         recordItemUsage(item);
-        finishAfterLaunch(item);
+        finishAfterLaunch(item, triggerEl);
       } catch (err) {
         showToast('打开失败：' + (err && err.message ? err.message : '未知错误'));
       }
@@ -854,10 +1170,10 @@
 
     function renderHeader() {
       const header = el('div', 'ql-header');
+      const startSlot = el('div', 'ql-header-start');
+      const centerSlot = el('div', 'ql-header-center');
+      const actions = el('div', 'ql-header-actions');
 
-      const brand = el('div', 'ql-brand');
-      const dot = el('span', 'ql-brand-dot', '⚡');
-      dot.setAttribute('aria-hidden', 'true');
       const titleText =
         state.view === 'form'
           ? state.editingId
@@ -868,21 +1184,39 @@
           : state.view === 'reg-import'
           ? '从 .reg 批量导入'
           : 'QuickLaunch';
-      brand.appendChild(dot);
-      brand.appendChild(el('span', '', titleText));
-      header.appendChild(brand);
 
-      const actions = el('div', 'ql-header-actions');
+      const subtitleText =
+        state.view === 'form'
+          ? state.editingId
+            ? '修改协议或图标'
+            : '新建启动条目'
+          : state.view === 'settings'
+          ? '偏好与数据管理'
+          : state.view === 'reg-import'
+          ? '批量协议预览'
+          : state.items.length > 0
+          ? `共 ${state.items.length} 项快捷启动`
+          : '快捷启动坞';
+
+      const brand = el('div', 'ql-brand');
+      brand.appendChild(el('span', 'ql-brand-title', titleText));
+      centerSlot.appendChild(brand);
+
+      const subtitle = el('div', 'ql-header-subtitle', subtitleText);
+      subtitleRef = subtitle;
+      centerSlot.appendChild(subtitle);
 
       if (state.view !== 'list') {
-        const backBtn = el('button', 'ql-icon-btn', '✕');
+        const backBtn = el('button', 'ql-icon-btn');
         backBtn.type = 'button';
         backBtn.title = '返回';
         backBtn.setAttribute('aria-label', '返回');
+        backBtn.appendChild(createSymbolicIcon('back', '←'));
         backBtn.addEventListener('click', () => {
           returnToList();
         });
-        actions.appendChild(backBtn);
+        startSlot.appendChild(backBtn);
+        actions.appendChild(createThemeToggleButton());
       } else {
         const layoutBtn = el('button', 'ql-icon-btn');
         layoutBtn.type = 'button';
@@ -896,15 +1230,17 @@
           });
         });
         layoutBtnRef = layoutBtn;
-        actions.appendChild(layoutBtn);
+        startSlot.appendChild(layoutBtn);
+        startSlot.appendChild(createThemeToggleButton());
 
         if (mode === 'dock') {
           const pinLabel = state.pinned ? '取消固定面板' : '固定展开面板';
-          const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''), '📌');
+          const pinBtn = el('button', 'ql-icon-btn' + (state.pinned ? ' is-active' : ''));
           pinBtn.type = 'button';
           pinBtn.title = pinLabel;
           pinBtn.setAttribute('aria-label', pinLabel);
           pinBtn.setAttribute('aria-pressed', String(state.pinned));
+          pinBtn.appendChild(createSymbolicIcon('pin', '📌'));
           pinBtn.addEventListener('click', () => {
             state.pinned = !state.pinned;
             render();
@@ -912,20 +1248,22 @@
           actions.appendChild(pinBtn);
         }
 
-        const settingsBtn = el('button', 'ql-icon-btn', '⚙');
+        const settingsBtn = el('button', 'ql-icon-btn');
         settingsBtn.type = 'button';
         settingsBtn.title = '设置与备份';
         settingsBtn.setAttribute('aria-label', '设置与备份');
+        settingsBtn.appendChild(createSymbolicIcon('settings', '⚙'));
         settingsBtn.addEventListener('click', () => {
           state.view = 'settings';
           render();
         });
         actions.appendChild(settingsBtn);
 
-        const addBtn = el('button', 'ql-icon-btn is-primary', '+');
+        const addBtn = el('button', 'ql-icon-btn is-primary');
         addBtn.type = 'button';
         addBtn.title = '新增快捷方式';
         addBtn.setAttribute('aria-label', '新增快捷方式');
+        addBtn.appendChild(createSymbolicIcon('plus', '+'));
         addBtn.addEventListener('click', () => {
           state.view = 'form';
           state.editingId = null;
@@ -935,12 +1273,30 @@
         actions.appendChild(addBtn);
       }
 
+      header.appendChild(startSlot);
+      header.appendChild(centerSlot);
       header.appendChild(actions);
       return header;
     }
 
+    let filteredCacheItems = null;
+    let filteredCacheSearch = null;
+    let filteredCacheUsage = null;
+    let filteredCacheResult = [];
+
     function getFilteredItems() {
-      return filterAndRankItems(state.items, state.search, state.usage);
+      if (
+        state.items === filteredCacheItems &&
+        state.search === filteredCacheSearch &&
+        state.usage === filteredCacheUsage
+      ) {
+        return filteredCacheResult;
+      }
+      filteredCacheItems = state.items;
+      filteredCacheSearch = state.search;
+      filteredCacheUsage = state.usage;
+      filteredCacheResult = filterAndRankItems(state.items, state.search, state.usage);
+      return filteredCacheResult;
     }
 
     function clearStaleSearch() {
@@ -1068,12 +1424,22 @@
         });
         input.addEventListener('keydown', (e) => {
           if (e.isComposing || e.keyCode === 229) return;
-          const matched = getFilteredItems();
-          if (matched.length === 0) return;
+          const key = e.key;
+          const isEnter = key === 'Enter';
           const isGrid = state.settings.layout !== 'list';
           const isEmptyInput = input.value.length === 0;
+          const isNavKey =
+            key === 'ArrowDown' ||
+            key === 'ArrowUp' ||
+            (isGrid && isEmptyInput && (key === 'ArrowLeft' || key === 'ArrowRight')) ||
+            (isEmptyInput && (key === 'Home' || key === 'End'));
 
-          if (e.key === 'Enter') {
+          if (!isEnter && !isNavKey) return;
+
+          const matched = getFilteredItems();
+          if (matched.length === 0) return;
+
+          if (isEnter) {
             e.preventDefault();
             const targetIdx =
               state.activeIndex >= 0 && state.activeIndex < matched.length ? state.activeIndex : 0;
@@ -1081,16 +1447,9 @@
             return;
           }
 
-          if (
-            e.key === 'ArrowDown' ||
-            e.key === 'ArrowUp' ||
-            (isGrid && isEmptyInput && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) ||
-            (isEmptyInput && (e.key === 'Home' || e.key === 'End'))
-          ) {
-            e.preventDefault();
-            state.activeIndex = computeNextActiveIndex(e.key, matched.length, isGrid);
-            syncActiveItem(true);
-          }
+          e.preventDefault();
+          state.activeIndex = computeNextActiveIndex(key, matched.length, isGrid);
+          syncActiveItem(true);
         });
         searchInputRef = input;
         searchBar.appendChild(input);
@@ -1120,7 +1479,7 @@
         launchBtn.type = 'button';
         launchBtn.title = item.name + '\n' + item.url;
         if (isActive) launchBtn.setAttribute('aria-current', 'true');
-        launchBtn.addEventListener('click', () => handleLaunch(item));
+        launchBtn.addEventListener('click', () => handleLaunch(item, launchBtn));
 
         launchBtn.appendChild(createAvatarNode(item, protocol, getFaviconOptions()));
         launchBtn.appendChild(buildLabelNode(item));
@@ -1229,17 +1588,27 @@
       const existing = state.editingId
         ? state.items.find((x) => x.id === state.editingId)
         : null;
+      const draft = state.formDraft;
+      state.formDraft = null;
 
       let formState = {
-        name: existing ? existing.name : '',
-        url: existing ? existing.url : '',
-        iconType: existing ? existing.iconType : 'auto'
+        name: draft ? draft.name : existing ? existing.name : '',
+        url: draft ? draft.url : existing ? existing.url : '',
+        iconType: draft ? draft.iconType : existing ? existing.iconType : 'auto'
       };
 
       // 按图标类型隔离草稿值，避免切换 Emoji / 图片图标时互相污染
       const iconDraft = {
-        emoji: existing && existing.iconType === 'emoji' ? existing.iconValue : '',
-        image: existing && existing.iconType === 'image' ? existing.iconValue : ''
+        emoji: draft
+          ? draft.iconDraft.emoji
+          : existing && existing.iconType === 'emoji'
+          ? existing.iconValue
+          : '',
+        image: draft
+          ? draft.iconDraft.image
+          : existing && existing.iconType === 'image'
+          ? existing.iconValue
+          : ''
       };
 
       const body = el('div', 'ql-body');
@@ -1257,7 +1626,10 @@
         form.appendChild(regBanner);
       }
 
+      const formCard = el('div', 'ql-boxed-list');
+
       // 名称
+      const nameRow = el('div', 'ql-boxed-row');
       const nameField = el('div', 'ql-field');
       nameField.appendChild(el('label', 'ql-label', '名称'));
       const nameInput = el('input', 'ql-input');
@@ -1270,9 +1642,11 @@
         formState.name = e.target.value;
       });
       nameField.appendChild(nameInput);
-      form.appendChild(nameField);
+      nameRow.appendChild(nameField);
+      formCard.appendChild(nameRow);
 
       // URL / 自定义协议
+      const urlRow = el('div', 'ql-boxed-row');
       const urlField = el('div', 'ql-field');
       const urlLabel = el('label', 'ql-label');
       urlLabel.appendChild(el('span', '', '自定义协议或链接'));
@@ -1316,9 +1690,11 @@
         updateUrlBadge();
       });
       updateUrlBadge();
-      form.appendChild(urlField);
+      urlRow.appendChild(urlField);
+      formCard.appendChild(urlRow);
 
       // 图标类型
+      const iconRow = el('div', 'ql-boxed-row');
       const iconField = el('div', 'ql-field');
       iconField.appendChild(el('label', 'ql-label', '图标样式'));
       const seg = el('div', 'ql-seg');
@@ -1388,7 +1764,18 @@
           uploadBtn.type = 'button';
           uploadBtn.title = mode === 'popup' ? '将在新标签页打开以便选择本地图片' : '选择本地图片并自动压缩';
           uploadBtn.addEventListener('click', () => {
-            triggerFilePicker(fileInput, 'form');
+            triggerFilePicker(fileInput, 'form', {
+              editingId: state.editingId,
+              draft: {
+                name: formState.name,
+                url: formState.url,
+                iconType: formState.iconType,
+                iconDraft: {
+                  emoji: iconDraft.emoji,
+                  image: iconDraft.image
+                }
+              }
+            });
           });
 
           row.appendChild(imgInput);
@@ -1418,7 +1805,9 @@
       iconField.appendChild(seg);
       iconField.appendChild(iconDetailBox);
       renderIconDetail();
-      form.appendChild(iconField);
+      iconRow.appendChild(iconField);
+      formCard.appendChild(iconRow);
+      form.appendChild(formCard);
 
       // 底部操作按钮
       const footer = el('div', 'ql-form-footer');
@@ -1549,9 +1938,35 @@
       const body = el('div', 'ql-body');
       const wrap = el('div', 'ql-form');
 
-      function addSegField(labelText, optionsList, currentValue, onSelect, isTwo) {
-        const field = el('div', 'ql-field');
-        field.appendChild(el('label', 'ql-label', labelText));
+      function createGroup(title) {
+        const group = el('div', 'ql-group');
+        group.appendChild(el('div', 'ql-group-title', title));
+        const list = el('div', 'ql-boxed-list');
+        group.appendChild(list);
+        wrap.appendChild(group);
+        return list;
+      }
+
+      function createRowHead(iconName, fallbackGlyph, titleText, captionText) {
+        const head = el('div', 'ql-boxed-row-head');
+        const iconBox = el('span', 'ql-boxed-row-icon');
+        iconBox.setAttribute('aria-hidden', 'true');
+        iconBox.appendChild(createSymbolicIcon(iconName, fallbackGlyph));
+        head.appendChild(iconBox);
+
+        const textWrap = el('div', 'ql-boxed-row-text');
+        const titleEl = el('label', 'ql-label ql-boxed-row-title', titleText);
+        textWrap.appendChild(titleEl);
+        if (captionText) {
+          textWrap.appendChild(el('span', 'ql-boxed-row-caption', captionText));
+        }
+        head.appendChild(textWrap);
+        return head;
+      }
+
+      function addSegRow(listEl, iconName, fallbackGlyph, labelText, captionText, optionsList, currentValue, onSelect, isTwo) {
+        const row = el('div', 'ql-boxed-row');
+        row.appendChild(createRowHead(iconName, fallbackGlyph, labelText, captionText));
         const seg = el('div', 'ql-seg' + (isTwo ? ' is-two' : ''));
         optionsList.forEach((opt) => {
           const isSelected = currentValue === opt.value;
@@ -1564,8 +1979,24 @@
           });
           seg.appendChild(btn);
         });
-        field.appendChild(seg);
-        wrap.appendChild(field);
+        row.appendChild(seg);
+        listEl.appendChild(row);
+      }
+
+      function addSwitchRow(listEl, iconName, fallbackGlyph, labelText, captionText, checked, onToggle) {
+        const row = el('div', 'ql-boxed-row is-inline');
+        row.appendChild(createRowHead(iconName, fallbackGlyph, labelText, captionText));
+        const sw = el('button', 'ql-switch');
+        sw.type = 'button';
+        sw.setAttribute('role', 'switch');
+        sw.setAttribute('aria-checked', String(Boolean(checked)));
+        sw.setAttribute('aria-label', labelText);
+        sw.appendChild(el('span', 'ql-switch-thumb'));
+        sw.addEventListener('click', () => {
+          runSafe(() => onToggle(!checked));
+        });
+        row.appendChild(sw);
+        listEl.appendChild(row);
       }
 
       function createSettingSaver(key) {
@@ -1576,8 +2007,14 @@
         };
       }
 
-      addSegField(
-        '边缘停靠位置（也可直接上下拖动拉手）',
+      // 1. 边缘栏行为
+      const dockGroup = createGroup('边缘栏');
+      addSegRow(
+        dockGroup,
+        'dock',
+        '◫',
+        '边缘停靠位置',
+        '也可直接上下拖动拉手调整高度',
         [
           { value: 'right', label: '靠右边缘' },
           { value: 'left', label: '靠左边缘' }
@@ -1587,19 +2024,24 @@
         true
       );
 
-      addSegField(
-        '边缘栏呼出方式',
-        [
-          { value: true, label: '悬停自动滑出' },
-          { value: false, label: '仅点击展开' }
-        ],
+      addSwitchRow(
+        dockGroup,
+        'hover',
+        '↗',
+        '悬停自动滑出',
+        state.settings.hoverOpen ? '鼠标靠近边缘拉手自动展开' : '仅在点击拉手时展开面板',
         state.settings.hoverOpen,
-        createSettingSaver('hoverOpen'),
-        true
+        createSettingSaver('hoverOpen')
       );
 
-      addSegField(
+      // 2. 外观与图标
+      const appearanceGroup = createGroup('外观与图标');
+      addSegRow(
+        appearanceGroup,
+        'palette',
+        '◐',
         '主题外观',
+        '跟随系统或固定浅色 / 深色风格',
         [
           { value: 'auto', label: '跟随系统' },
           { value: 'light', label: '浅色' },
@@ -1612,15 +2054,19 @@
 
       if (supportsOptionalFaviconSetting()) {
         const autoFaviconActive = Boolean(state.settings.autoFavicon && state.faviconGranted);
-        addSegField(
+        addSegRow(
+          appearanceGroup,
+          'globe',
+          '🌐',
           '自动显示网页图标',
+          '使用浏览器本地缓存的网站图标（按需授权）',
           [
             { value: false, label: '关闭（首字徽章）' },
             {
               value: true,
               label: '开启（自动图标）',
               title:
-                mode === 'popup' && !state.faviconGranted
+                (mode === 'popup' || mode === 'dock') && !state.faviconGranted
                   ? '将在新标签页打开以便授权网页图标权限'
                   : '使用浏览器本地缓存的网站图标（按需申请 favicon 权限）'
             }
@@ -1645,10 +2091,21 @@
               }
               return;
             }
+            if (mode === 'dock') {
+              const opened = await openSettingsTabViaBackground('settings');
+              if (!opened) {
+                showToast('无法打开设置页，请刷新当前网页或通过工具栏弹窗授权');
+              }
+              return;
+            }
             if (mode === 'popup') {
               if (openInTabForFileAction('settings')) {
                 return;
               }
+            }
+            if (!hasDirectFaviconPermissionApi()) {
+              showToast('当前环境不支持直接申请权限，请在扩展设置页中授权');
+              return;
             }
             const granted = await requestFaviconPermission();
             if (granted) {
@@ -1672,8 +2129,14 @@
         );
       }
 
-      addSegField(
+      // 3. 协议启动
+      const protocolGroup = createGroup('协议启动');
+      addSegRow(
+        protocolGroup,
+        'link',
+        '⚡',
         '自定义协议打开方式',
+        '选择原页静默直连或同源中转页',
         [
           { value: 'direct', label: '原页直连（不开新页）' },
           { value: 'relay', label: '同源中转（自动返回）' }
@@ -1683,7 +2146,10 @@
         true
       );
 
-      const resetRow = el('div', 'ql-btn-wrap');
+      const resetRow = el('div', 'ql-boxed-row is-inline');
+      resetRow.appendChild(
+        createRowHead('settings', '↺', '中转页授权记录', '清除后下次拉起将重新引导勾选')
+      );
       const resetBtn = el('button', 'ql-btn is-sm', '重置中转页授权记录');
       resetBtn.type = 'button';
       resetBtn.title = '如果浏览器清除了“始终允许”偏好，点此恢复首次授权引导';
@@ -1694,7 +2160,12 @@
         });
       });
       resetRow.appendChild(resetBtn);
+      protocolGroup.appendChild(resetRow);
 
+      const resetUsageRow = el('div', 'ql-boxed-row is-inline');
+      resetUsageRow.appendChild(
+        createRowHead('settings', '↺', '使用频率统计', '清除启动次数与最近使用记录，恢复默认搜索排序')
+      );
       const resetUsageBtn = el('button', 'ql-btn is-sm', '重置使用频率统计');
       resetUsageBtn.type = 'button';
       resetUsageBtn.title = '清除所有快捷方式的启动次数与最近使用记录，恢复默认搜索排序';
@@ -1704,24 +2175,28 @@
           showToast('已重置使用频率统计');
         });
       });
-      resetRow.appendChild(resetUsageBtn);
-      wrap.appendChild(resetRow);
+      resetUsageRow.appendChild(resetUsageBtn);
+      protocolGroup.appendChild(resetUsageRow);
 
-      wrap.appendChild(el('div', 'ql-divider'));
-
-      // 当前网站隐藏与黑名单管理
+      // 4. 当前网站隐藏与黑名单管理
       if (currentHostname || (state.settings.hiddenHosts && state.settings.hiddenHosts.length > 0)) {
-        const siteField = el('div', 'ql-field');
-        siteField.appendChild(el('label', 'ql-label', '站点边缘栏显示控制（全屏视频会自动隐藏）'));
+        const siteGroup = createGroup('站点显示控制');
 
         if (currentHostname) {
           const isHiddenNow = store.isHostHidden(state.settings, currentHostname);
+          const siteRow = el('div', 'ql-boxed-row is-inline');
+          siteRow.appendChild(
+            createRowHead('eye', '👁', currentHostname, '全屏视频时会自动隐藏边缘栏')
+          );
           const toggleSiteBtn = el(
             'button',
             'ql-btn is-sm' + (isHiddenNow ? ' is-primary' : ''),
-            isHiddenNow ? `在 ${currentHostname} 恢复显示` : `在 ${currentHostname} 隐藏边缘栏`
+            isHiddenNow ? '恢复显示' : '隐藏边缘栏'
           );
           toggleSiteBtn.type = 'button';
+          toggleSiteBtn.title = isHiddenNow
+            ? `在 ${currentHostname} 恢复显示`
+            : `在 ${currentHostname} 隐藏边缘栏`;
           toggleSiteBtn.addEventListener('click', () => {
             runSafe(async () => {
               state.settings = await store.toggleHiddenHost(currentHostname);
@@ -1734,11 +2209,14 @@
               render();
             });
           });
-          siteField.appendChild(toggleSiteBtn);
+          siteRow.appendChild(toggleSiteBtn);
+          siteGroup.appendChild(siteRow);
         }
 
         const hiddenList = state.settings.hiddenHosts || [];
         if (hiddenList.length > 0) {
+          const chipsRow = el('div', 'ql-boxed-row');
+          chipsRow.appendChild(el('span', 'ql-boxed-row-caption', '已隐藏边缘栏的站点'));
           const chips = el('div', 'ql-host-chips');
           hiddenList.forEach((h) => {
             const tag = el('span', 'ql-host-tag');
@@ -1758,16 +2236,17 @@
             tag.appendChild(rmBtn);
             chips.appendChild(tag);
           });
-          siteField.appendChild(chips);
+          chipsRow.appendChild(chips);
+          siteGroup.appendChild(chipsRow);
         }
-
-        wrap.appendChild(siteField);
-        wrap.appendChild(el('div', 'ql-divider'));
       }
 
-      // 备份与恢复
-      const backupField = el('div', 'ql-field');
-      backupField.appendChild(el('label', 'ql-label', '数据迁移与快速导入（也支持直接拖入 .reg 文件）'));
+      // 5. 备份与恢复
+      const backupGroup = createGroup('数据迁移与备份');
+      const backupRow = el('div', 'ql-boxed-row');
+      backupRow.appendChild(
+        createRowHead('backup', '⇅', '快速导入与配置备份', '也支持直接拖入 .reg 文件到面板')
+      );
       const btnRow = el('div', 'ql-btn-wrap');
 
       const importRegBtn = el('button', 'ql-btn is-sm is-primary', '导入 .reg');
@@ -1846,8 +2325,8 @@
       btnRow.appendChild(importBtn);
       btnRow.appendChild(sampleBtn);
       btnRow.appendChild(importInput);
-      backupField.appendChild(btnRow);
-      wrap.appendChild(backupField);
+      backupRow.appendChild(btnRow);
+      backupGroup.appendChild(backupRow);
 
       const tipText =
         state.settings.launchMode === 'relay'
@@ -2020,6 +2499,8 @@
     function render() {
       itemsHostRef = null;
       layoutBtnRef = null;
+      themeBtnRef = null;
+      subtitleRef = null;
       panel.textContent = '';
       panel.appendChild(renderHeader());
       if (state.view === 'form') {
@@ -2032,6 +2513,7 @@
         panel.appendChild(renderListView());
       }
       notifyLock();
+      notifyRender();
     }
 
     function refreshListInPlace() {
@@ -2041,6 +2523,8 @@
         return;
       }
       syncLayoutButton(layoutBtnRef);
+      syncThemeButton(themeBtnRef);
+      syncSubtitle();
       renderItemsContainer(itemsHostRef);
     }
 
@@ -2092,7 +2576,10 @@
         state.settings = data.settings;
         state.faviconGranted = Boolean(data.faviconGranted);
         state.usage = data.usage || {};
-        if (supportsOptionalFaviconSetting()) {
+        if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
+          state.editingId = null;
+        }
+        if (supportsOptionalFaviconSetting() && hasDirectFaviconPermissionApi()) {
           const liveGranted = await queryFaviconPermission();
           state.faviconGranted = liveGranted;
           if (liveGranted !== Boolean(data.faviconGranted)) {
@@ -2112,6 +2599,9 @@
           setTimeout(() => searchInputRef && searchInputRef.focus(), 20);
         }
       } catch (err) {
+        if (state.editingId && !state.items.some((item) => item.id === state.editingId)) {
+          state.editingId = null;
+        }
         render();
         if (typeof opts.onReady === 'function') {
           opts.onReady();
@@ -2127,6 +2617,7 @@
       const faviconGrantedChanged = Object.prototype.hasOwnProperty.call(data, 'faviconGranted');
       const usageChanged = Object.prototype.hasOwnProperty.call(data, 'usage');
       const prevLayout = state.settings && state.settings.layout;
+      const prevTheme = state.settings && state.settings.theme;
       const prevAutoFavicon = Boolean(state.settings && state.settings.autoFavicon);
       const prevFaviconGranted = Boolean(state.faviconGranted);
 
@@ -2144,13 +2635,17 @@
         state.usage = data.usage || {};
       }
       const layoutChanged = settingsChanged && state.settings.layout !== prevLayout;
+      const themeChanged = settingsChanged && state.settings.theme !== prevTheme;
       const faviconDisplayChanged =
         (settingsChanged && Boolean(state.settings.autoFavicon) !== prevAutoFavicon) ||
         (faviconGrantedChanged && Boolean(state.faviconGranted) !== prevFaviconGranted);
       const searchRankingChanged = usageChanged && state.search.trim().length > 0;
+      if (themeChanged) {
+        syncThemeButton(themeBtnRef);
+      }
       if (state.view === 'list' && (itemsChanged || layoutChanged || faviconDisplayChanged || searchRankingChanged)) {
         refreshListInPlace();
-      } else if (state.view === 'settings' && faviconDisplayChanged) {
+      } else if (state.view === 'settings' && (faviconDisplayChanged || themeChanged)) {
         render();
       }
     });
@@ -2182,6 +2677,8 @@
   global.QLDock.computeFrecencyBonus = computeFrecencyBonus;
   global.QLDock.scoreShortcutItem = scoreShortcutItem;
   global.QLDock.filterAndRankItems = filterAndRankItems;
+  global.QLDock.FORM_DRAFT_STORAGE_PREFIX = FORM_DRAFT_STORAGE_PREFIX;
+  global.QLDock.FORM_DRAFT_TTL_MS = FORM_DRAFT_TTL_MS;
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -2190,7 +2687,9 @@
       supportsOptionalFaviconSetting,
       computeFrecencyBonus,
       scoreShortcutItem,
-      filterAndRankItems
+      filterAndRankItems,
+      FORM_DRAFT_STORAGE_PREFIX,
+      FORM_DRAFT_TTL_MS
     };
   }
 })(globalThis);

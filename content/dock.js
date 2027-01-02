@@ -61,6 +61,9 @@
   let dragStartY = 0;
   let dragStartPercent = 42;
   let didDragMove = false;
+  let drawerResizeObserver = null;
+  let isObservingDrawer = false;
+  let lastDrawerHeight = null;
   const currentHostname = (window.location && window.location.hostname) || '';
 
   function isDrawerFocused() {
@@ -83,10 +86,12 @@
       handleHit.setAttribute('aria-expanded', 'false');
       wrap.classList.remove('is-open');
       host.style.display = 'none';
+      syncDrawerObserver();
     } else {
       host.style.display = '';
       drawer.inert = !isOpen;
       handleHit.setAttribute('aria-expanded', String(isOpen));
+      syncDrawerObserver();
     }
   }
 
@@ -113,21 +118,53 @@
     }
   }
 
+  function syncDrawerObserver() {
+    if (typeof global.ResizeObserver !== 'function') return;
+    const shouldObserve = isOpen && isHostVisible();
+    if (shouldObserve) {
+      if (!drawerResizeObserver) {
+        drawerResizeObserver = new global.ResizeObserver(() => {
+          if (!isOpen || !isHostVisible()) return;
+          const nextHeight = drawer.offsetHeight || 0;
+          if (lastDrawerHeight !== null && nextHeight === lastDrawerHeight) return;
+          positionDrawer();
+        });
+      }
+      if (!isObservingDrawer) {
+        drawerResizeObserver.observe(drawer);
+        isObservingDrawer = true;
+      }
+    } else if (drawerResizeObserver && isObservingDrawer) {
+      drawerResizeObserver.unobserve(drawer);
+      isObservingDrawer = false;
+      lastDrawerHeight = null;
+    }
+  }
+
   function positionDrawer() {
     if (!isOpen || !isHostVisible()) return;
     const vh = window.innerHeight || 800;
     const anchorY = (currentTopPercent / 100) * vh;
-    const estHeight = Math.min(520, Math.round(vh * 0.82), Math.max(drawer.offsetHeight || 0, 260));
+    const measuredHeight = drawer.offsetHeight || 0;
+    lastDrawerHeight = measuredHeight;
+    const maxHeight = Math.max(0, Math.min(520, Math.round(vh * 0.82), vh - 24));
+    const estHeight = Math.min(maxHeight, Math.max(measuredHeight, 260));
+    let nextTop = 'auto';
+    let nextBottom = 'auto';
     if (currentTopPercent <= 55) {
       const maxTop = Math.max(12, vh - estHeight - 12);
       const topPx = Math.max(12, Math.min(maxTop, Math.round(anchorY - 48)));
-      drawer.style.top = topPx + 'px';
-      drawer.style.bottom = 'auto';
+      nextTop = topPx + 'px';
     } else {
       const maxBottom = Math.max(12, vh - estHeight - 12);
       const bottomPx = Math.max(12, Math.min(maxBottom, Math.round(vh - anchorY - 48)));
-      drawer.style.bottom = bottomPx + 'px';
-      drawer.style.top = 'auto';
+      nextBottom = bottomPx + 'px';
+    }
+    if (drawer.style.top !== nextTop) {
+      drawer.style.top = nextTop;
+    }
+    if (drawer.style.bottom !== nextBottom) {
+      drawer.style.bottom = nextBottom;
     }
   }
 
@@ -160,6 +197,7 @@
       pendingFocusDrawer = false;
     }
     wrap.classList.toggle('is-open', isOpen);
+    syncDrawerObserver();
     if (isOpen && openOpts.focusDrawer) {
       const focusTarget = () => {
         if (!isOpen) return;
@@ -333,6 +371,11 @@
       },
       onSettingsChange(settings) {
         applySettings(settings);
+      },
+      onRender() {
+        if (isOpen && isHostVisible()) {
+          positionDrawer();
+        }
       },
       onReady() {
         if (isOpen) {
