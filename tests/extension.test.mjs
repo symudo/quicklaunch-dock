@@ -1408,6 +1408,9 @@ function createDockTestHarness({ hostname = 'example.com', initialStorage = {}, 
       this.dispatchEvent({ type: 'blur', bubbles: false });
       this.dispatchEvent({ type: 'focusout', bubbles: true, relatedTarget: null });
     }
+    click() {
+      this.dispatchEvent({ type: 'click', bubbles: true });
+    }
     remove() {
       if (this.parentNode) {
         const root = this._getRootNode();
@@ -2570,6 +2573,109 @@ test('content/dock.js onLaunched 450ms 自动关闭可被锁定、聚焦、悬�
   await harness.settle(420);
   assert.equal(harness.wrap.classList.contains('is-open'), true);
   harness.sandbox.dispatchWindowEvent({ type: 'mouseup' });
+});
+
+test('content/dock.js 直接点击快捷方式按钮后在未固定模式下自动失焦并允许 450ms 自动关闭与 mouseleave 关闭，固定模式下保留焦点', async () => {
+  const harness = createDockTestHarness({
+    hostname: 'example.com',
+    initialStorage: {
+      qldock_items_v1: [
+        { id: '1', name: 'VS Code', url: 'vscode://', iconType: 'emoji', iconValue: '💻' },
+        { id: '2', name: 'Example', url: 'https://example.com', iconType: 'emoji', iconValue: '🌐' }
+      ],
+      qldock_settings_v1: {
+        side: 'right',
+        topPercent: 42,
+        hoverOpen: true,
+        theme: 'auto',
+        hiddenHosts: []
+      }
+    }
+  });
+  await harness.settle();
+
+  // 1. 未固定模式下直接聚焦并点击快捷方式按钮：应失焦并在 450ms 后自动关闭抽屉
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  const launchBtns = harness.drawer.querySelectorAll('.ql-card-launch');
+  assert.equal(launchBtns.length, 2);
+  const directLaunchBtn = launchBtns[0];
+  directLaunchBtn.focus();
+  assert.equal(harness.shadow.activeElement, directLaunchBtn);
+  directLaunchBtn.click();
+  await harness.settle(20);
+  assert.equal(harness.shadow.activeElement, null);
+  await harness.settle(480);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+
+  // 2. 未固定模式下直接点击快捷方式按钮后移出抽屉：mouseleave 应在 320ms 内关闭抽屉
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  const secondLaunchBtn = harness.drawer.querySelector('.ql-card-launch');
+  assert.ok(secondLaunchBtn);
+  secondLaunchBtn.focus();
+  assert.equal(harness.shadow.activeElement, secondLaunchBtn);
+  secondLaunchBtn.click();
+  await harness.settle(20);
+  assert.equal(harness.shadow.activeElement, null);
+  harness.drawer.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(350);
+  assert.equal(harness.wrap.classList.contains('is-open'), false);
+
+  // 3. 固定模式下直接点击快捷方式按钮：应保留按钮焦点且抽屉不关闭
+  harness.handleHit.dispatchEvent({ type: 'click' });
+  await harness.settle();
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  const pinBtn = harness.drawer
+    .querySelectorAll('.ql-icon-btn')
+    .find((btn) => btn.getAttribute('aria-pressed') !== null);
+  assert.ok(pinBtn);
+  pinBtn.click();
+  await harness.settle();
+
+  const pinnedLaunchBtn = harness.drawer.querySelector('.ql-card-launch');
+  assert.ok(pinnedLaunchBtn);
+  pinnedLaunchBtn.focus();
+  assert.equal(harness.shadow.activeElement, pinnedLaunchBtn);
+  pinnedLaunchBtn.click();
+  await harness.settle(500);
+  assert.equal(harness.shadow.activeElement, pinnedLaunchBtn);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+  harness.drawer.dispatchEvent({ type: 'mouseleave' });
+  await harness.settle(360);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
+
+  // 取消固定，验证异步 openLink 期间焦点转移到其他控件时不会误失焦新焦点目标
+  const unpinBtn = harness.drawer
+    .querySelectorAll('.ql-icon-btn')
+    .find((btn) => btn.getAttribute('aria-pressed') === 'true');
+  assert.ok(unpinBtn);
+  unpinBtn.click();
+  await harness.settle();
+
+  let resolveOpenLink;
+  harness.sandbox.QLDock.store.openLink = () =>
+    new Promise((resolve) => {
+      resolveOpenLink = resolve;
+    });
+
+  const webLaunchBtn = harness.drawer.querySelectorAll('.ql-card-launch')[1];
+  const otherControl = harness.drawer.querySelector('.ql-icon-btn');
+  assert.ok(webLaunchBtn && otherControl);
+  webLaunchBtn.focus();
+  assert.equal(harness.shadow.activeElement, webLaunchBtn);
+  webLaunchBtn.click();
+  otherControl.focus();
+  assert.equal(harness.shadow.activeElement, otherControl);
+  resolveOpenLink();
+  await harness.settle(500);
+  assert.equal(harness.shadow.activeElement, otherControl);
+  assert.equal(harness.wrap.classList.contains('is-open'), true);
 });
 
 test('content/dock.js 拖拽期间全屏或 hiddenHosts 隐藏时立即中止拖拽且不保存位置', async () => {
