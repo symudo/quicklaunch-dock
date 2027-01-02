@@ -84,6 +84,10 @@
     magnet: '🧲'
   };
 
+  /**
+   * @param {string} scheme
+   * @returns {{ iconType: QLDockIconType, iconValue: string }}
+   */
   function suggestIconForScheme(scheme) {
     const key = String(scheme || '').trim().toLowerCase();
     const emoji = SCHEME_EMOJI_MAP[key];
@@ -103,6 +107,10 @@
     throw new Error('QLDock.protocol not loaded');
   }
 
+  /**
+   * @param {string | ArrayBuffer | Uint8Array} input
+   * @returns {string}
+   */
   function decodeRegBytes(input) {
     if (typeof input === 'string') {
       return input.replace(/^\uFEFF/, '');
@@ -269,6 +277,12 @@
     return base;
   }
 
+  /**
+   * @param {string} scheme
+   * @param {string} description
+   * @param {string} command
+   * @returns {string}
+   */
   function deriveDisplayName(scheme, description, command) {
     if (typeof description === 'string' && description.trim()) {
       let cleaned = description.trim();
@@ -325,13 +339,29 @@
     }
   }
 
+  /**
+   * @typedef {Object} RegSectionGroup
+   * @property {string} scope
+   * @property {string} scheme
+   * @property {boolean} hasMarker
+   * @property {string} description
+   * @property {string} command
+   * @property {number} sectionCount
+   */
+
+  /**
+   * @param {string} text
+   * @returns {QLDockRegParseResult}
+   */
   function parseRegText(text) {
     let src = String(text || '');
     if (src.indexOf('\n') === -1 && src.indexOf('\r') !== -1) {
       src = src.replace(/\r/g, '\n');
     }
 
+    /** @type {Map<string, RegSectionGroup>} */
     const groupsMap = new Map();
+    /** @type {{ grp: RegSectionGroup, relLower: string } | null} */
     let current = null;
     let skippedKeys = 0;
     let pending = '';
@@ -506,11 +536,16 @@
     };
   }
 
+  /**
+   * @param {string | ArrayBuffer | Uint8Array} bufferOrBytes
+   * @returns {QLDockRegParseResult}
+   */
   function parseRegBuffer(bufferOrBytes) {
     const text = decodeRegBytes(bufferOrBytes);
     return parseRegText(text);
   }
 
+  /** @type {QLDockRegParserApi} */
   const api = {
     decodeRegBytes,
     parseRegText,

@@ -11,12 +11,12 @@
   const titleEl = document.getElementById('title');
   const urlBoxEl = document.getElementById('urlBox');
   const statusEl = document.getElementById('status');
-  const retryBtn = document.getElementById('retryBtn');
-  const markKnownBtn = document.getElementById('markKnownBtn');
-  const pauseBtn = document.getElementById('pauseBtn');
-  const extendBtn = document.getElementById('extendBtn');
-  const revokeKnownBtn = document.getElementById('revokeKnownBtn');
-  const closeBtn = document.getElementById('closeBtn');
+  const retryBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('retryBtn'));
+  const markKnownBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('markKnownBtn'));
+  const pauseBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('pauseBtn'));
+  const extendBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('extendBtn'));
+  const revokeKnownBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('revokeKnownBtn'));
+  const closeBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('closeBtn'));
   const cardEl = typeof document.querySelector === 'function' ? document.querySelector('.card') : null;
 
   const FIRST_USE_STATUS =
