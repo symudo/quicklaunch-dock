@@ -3885,3 +3885,211 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   dockSettingsApi.destroy();
   dockApi.destroy();
 });
+
+test('WCAG 2.2 对比度校验：shared/styles.js 与 launcher/launch.html 浅/深色主题文本 (>=4.5:1) 与非文本控件 (>=3:1)', () => {
+  const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
+  const launcherHtml = fs.readFileSync(path.join(ROOT, 'launcher/launch.html'), 'utf8');
+  const launcherStyleMatch = launcherHtml.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(launcherStyleMatch, 'launcher/launch.html 应包含 <style> 块');
+  const launcherCss = launcherStyleMatch[1];
+
+  function parseTokens(blockText) {
+    const tokens = {};
+    for (const m of blockText.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+      tokens[m[1].trim()] = m[2].trim();
+    }
+    return tokens;
+  }
+
+  function parseColor(str) {
+    const s = str.trim();
+    if (s.startsWith('#')) {
+      let hex = s.slice(1);
+      if (hex.length === 3) {
+        hex = hex.split('').map((c) => c + c).join('');
+      }
+      assert.equal(hex.length, 6, `不支持的十六进制颜色: ${str}`);
+      return {
+        r: parseInt(hex.slice(0, 2), 16),
+        g: parseInt(hex.slice(2, 4), 16),
+        b: parseInt(hex.slice(4, 6), 16),
+        a: 1
+      };
+    }
+    const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+    assert.ok(m, `不支持的颜色格式: ${str}`);
+    return {
+      r: Number(m[1]),
+      g: Number(m[2]),
+      b: Number(m[3]),
+      a: m[4] === undefined ? 1 : Number(m[4])
+    };
+  }
+
+  function compositeOver(fg, bg, extraOpacity = 1) {
+    const alpha = Math.max(0, Math.min(1, fg.a * extraOpacity));
+    return {
+      r: fg.r * alpha + bg.r * (1 - alpha),
+      g: fg.g * alpha + bg.g * (1 - alpha),
+      b: fg.b * alpha + bg.b * (1 - alpha),
+      a: 1
+    };
+  }
+
+  function relativeLuminance(c) {
+    const toLinear = (v) => {
+      const s = v / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * toLinear(c.r) + 0.7152 * toLinear(c.g) + 0.0722 * toLinear(c.b);
+  }
+
+  function contrastRatio(c1, c2) {
+    const l1 = relativeLuminance(c1);
+    const l2 = relativeLuminance(c2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function assertContrast(label, fg, bg, minRatio, extraOpacity = 1) {
+    const effectiveFg = compositeOver(fg, bg, extraOpacity);
+    const ratio = contrastRatio(effectiveFg, bg);
+    assert.ok(
+      ratio >= minRatio,
+      `${label} 对比度不足: ${ratio.toFixed(2)}:1（要求 >= ${minRatio.toFixed(1)}:1）`
+    );
+  }
+
+  const WHITE = parseColor('#ffffff');
+  const BLACK = parseColor('#000000');
+
+  // 1. 解析 shared/styles.js 的三组主题 token 块
+  const lightPanelMatch = PANEL_CSS.match(/:host,\s*\.ql-root\s*\{([^}]*)\}/);
+  const darkAutoPanelMatch = PANEL_CSS.match(
+    /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:host\(\[data-theme="auto"\]\),\s*\.ql-root\[data-theme="auto"\]\s*\{([^}]*)\}\s*\}/
+  );
+  const darkExplicitPanelMatch = PANEL_CSS.match(
+    /:host\(\[data-theme="dark"\]\),\s*\.ql-root\[data-theme="dark"\]\s*\{([^}]*)\}/
+  );
+  assert.ok(lightPanelMatch, 'shared/styles.js 应包含浅色主题 token 块');
+  assert.ok(darkAutoPanelMatch, 'shared/styles.js 应包含深色 auto 主题 token 块');
+  assert.ok(darkExplicitPanelMatch, 'shared/styles.js 应包含显式 dark 主题 token 块');
+
+  const panelLight = parseTokens(lightPanelMatch[1]);
+  const panelDarkAuto = parseTokens(darkAutoPanelMatch[1]);
+  const panelDark = parseTokens(darkExplicitPanelMatch[1]);
+  assert.deepEqual(panelDarkAuto, panelDark, '深色 auto 与显式 dark 主题 token 必须保持一致');
+
+  const tagMutedMatch = PANEL_CSS.match(/\.ql-tag-muted\s*\{[^}]*background:\s*([^;]+);/);
+  assert.ok(tagMutedMatch, '.ql-tag-muted 应定义 background');
+  const tagMutedBgRaw = parseColor(tagMutedMatch[1]);
+
+  // 校验 .ql-handle-bar 与 .ql-row-edit 无半透明叠加，且焦点规则使用 --ql-accent-text
+  const handleBarMatch = PANEL_CSS.match(/\.ql-handle-bar\s*\{([^}]*)\}/);
+  assert.ok(handleBarMatch, '.ql-handle-bar 规则应存在');
+  const handleOpacityMatch = handleBarMatch[1].match(/opacity\s*:\s*([\d.]+)/);
+  const handleOpacity = handleOpacityMatch ? Number(handleOpacityMatch[1]) : 1;
+  assert.equal(handleOpacity, 1, '.ql-handle-bar 的 opacity 应为 1');
+
+  const rowEditMatch = PANEL_CSS.match(/\.ql-row-edit\s*\{([^}]*)\}/);
+  assert.ok(rowEditMatch, '.ql-row-edit 规则应存在');
+  const rowEditOpacityMatch = rowEditMatch[1].match(/opacity\s*:\s*([\d.]+)/);
+  const rowEditOpacity = rowEditOpacityMatch ? Number(rowEditOpacityMatch[1]) : 1;
+  assert.equal(rowEditOpacity, 1, '.ql-row-edit 不应使用低于 1 的 opacity');
+
+  assert.match(PANEL_CSS, /\.ql-handle-hit:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--ql-accent-text\)/);
+  assert.match(PANEL_CSS, /\.ql-input:focus\s*\{[^}]*border-color:\s*var\(--ql-accent-text\)/);
+  assert.match(PANEL_CSS, /\.ql-icon-btn:focus-visible[\s\S]*?outline:\s*2px\s+solid\s+var\(--ql-accent-text\)/);
+  assert.match(PANEL_CSS, /\.ql-card-launch:focus-visible[\s\S]*?outline:\s*2px\s+solid\s+var\(--ql-accent-text\)/);
+
+  // 2. 校验 shared/styles.js 浅色与深色主题所有文本与非文本对比度
+  for (const [themeName, tokens, pageBackdrop] of [
+    ['panel-light', panelLight, WHITE],
+    ['panel-dark', panelDark, BLACK]
+  ]) {
+    const bg = compositeOver(parseColor(tokens['--ql-bg']), pageBackdrop);
+    const surface = parseColor(tokens['--ql-surface']);
+    const surfaceHover = parseColor(tokens['--ql-surface-hover']);
+    const border = parseColor(tokens['--ql-border']);
+    const text = parseColor(tokens['--ql-text']);
+    const textMuted = parseColor(tokens['--ql-text-muted']);
+    const accent = parseColor(tokens['--ql-accent']);
+    const accentHover = parseColor(tokens['--ql-accent-hover']);
+    const accentText = parseColor(tokens['--ql-accent-text']);
+    const accentSoftOnBg = compositeOver(parseColor(tokens['--ql-accent-soft']), bg);
+    const danger = parseColor(tokens['--ql-danger']);
+    const tagMutedBg = compositeOver(tagMutedBgRaw, surface);
+    const handleBg = parseColor(tokens['--ql-handle-bg']);
+    const handleHover = parseColor(tokens['--ql-handle-hover']);
+
+    // WCAG 2.2 SC 1.4.3 正常文本 >= 4.5:1
+    assertContrast(`${themeName} --ql-text on --ql-bg`, text, bg, 4.5);
+    assertContrast(`${themeName} --ql-text on --ql-surface`, text, surface, 4.5);
+    assertContrast(`${themeName} --ql-text on --ql-surface-hover`, text, surfaceHover, 4.5);
+    assertContrast(`${themeName} --ql-text on --ql-accent-soft`, text, accentSoftOnBg, 4.5);
+    assertContrast(`${themeName} --ql-text-muted on --ql-bg`, textMuted, bg, 4.5);
+    assertContrast(`${themeName} --ql-text-muted on --ql-surface`, textMuted, surface, 4.5);
+    assertContrast(`${themeName} --ql-text-muted on --ql-surface-hover`, textMuted, surfaceHover, 4.5);
+    assertContrast(`${themeName} --ql-text-muted on .ql-tag-muted`, textMuted, tagMutedBg, 4.5);
+    assertContrast(`${themeName} --ql-accent-text on --ql-bg`, accentText, bg, 4.5);
+    assertContrast(`${themeName} --ql-accent-text on --ql-surface`, accentText, surface, 4.5);
+    assertContrast(`${themeName} --ql-accent-text on --ql-surface-hover`, accentText, surfaceHover, 4.5);
+    assertContrast(`${themeName} --ql-accent-text on --ql-accent-soft`, accentText, accentSoftOnBg, 4.5);
+    assertContrast(`${themeName} #ffffff on --ql-accent`, WHITE, accent, 4.5);
+    assertContrast(`${themeName} #ffffff on --ql-accent-hover`, WHITE, accentHover, 4.5);
+    assertContrast(`${themeName} --ql-danger on --ql-bg`, danger, bg, 4.5);
+    assertContrast(`${themeName} toast --ql-bg on --ql-text`, bg, text, 4.5);
+
+    // WCAG 2.2 SC 1.4.11 非文本边界、焦点环、拉手与图标 >= 3.0:1
+    assertContrast(`${themeName} --ql-border on --ql-bg`, border, bg, 3.0);
+    assertContrast(`${themeName} --ql-border on --ql-surface`, border, surface, 3.0);
+    assertContrast(`${themeName} --ql-border on --ql-surface-hover`, border, surfaceHover, 3.0);
+    assertContrast(`${themeName} focus --ql-accent-text on --ql-bg`, accentText, bg, 3.0);
+    assertContrast(`${themeName} focus --ql-accent-text on --ql-surface`, accentText, surface, 3.0);
+    assertContrast(`${themeName} focus --ql-accent-text on --ql-surface-hover`, accentText, surfaceHover, 3.0);
+    assertContrast(`${themeName} .ql-handle-bar on white`, handleBg, WHITE, 3.0, handleOpacity);
+    assertContrast(`${themeName} .ql-handle-bar on black`, handleBg, BLACK, 3.0, handleOpacity);
+    assertContrast(`${themeName} .ql-handle-bar hover on white`, handleHover, WHITE, 3.0);
+    assertContrast(`${themeName} .ql-handle-bar hover on black`, handleHover, BLACK, 3.0);
+    assertContrast(`${themeName} .ql-row-edit on --ql-surface`, textMuted, surface, 3.0, rowEditOpacity);
+  }
+
+  // 3. 解析并校验 launcher/launch.html 浅色与深色主题
+  const launcherLightMatch = launcherCss.match(/:root\s*\{([^}]*)\}/);
+  const launcherDarkMatch = launcherCss.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([^}]*)\}\s*\}/);
+  const urlBoxMatch = launcherCss.match(/\.url-box\s*\{[^}]*background:\s*([^;]+);/);
+  assert.ok(launcherLightMatch, 'launcher/launch.html 应包含浅色 :root token 块');
+  assert.ok(launcherDarkMatch, 'launcher/launch.html 应包含深色 :root token 块');
+  assert.ok(urlBoxMatch, 'launcher/launch.html .url-box 应定义 background');
+
+  const launcherLight = parseTokens(launcherLightMatch[1]);
+  const launcherDark = parseTokens(launcherDarkMatch[1]);
+  const urlBoxBgRaw = parseColor(urlBoxMatch[1]);
+
+  for (const [themeName, tokens] of [
+    ['launcher-light', launcherLight],
+    ['launcher-dark', launcherDark]
+  ]) {
+    const bg = parseColor(tokens['--bg']);
+    const card = parseColor(tokens['--card']);
+    const border = parseColor(tokens['--border']);
+    const text = parseColor(tokens['--text']);
+    const muted = parseColor(tokens['--muted']);
+    const accent = parseColor(tokens['--accent']);
+    const accentHover = parseColor(tokens['--accent-hover']);
+    const danger = parseColor(tokens['--danger']);
+    const urlBoxBg = compositeOver(urlBoxBgRaw, card);
+
+    // WCAG 2.2 SC 1.4.3 正常文本 >= 4.5:1
+    assertContrast(`${themeName} --text on --card`, text, card, 4.5);
+    assertContrast(`${themeName} --text on --bg`, text, bg, 4.5);
+    assertContrast(`${themeName} --muted on --card`, muted, card, 4.5);
+    assertContrast(`${themeName} --muted on .url-box`, muted, urlBoxBg, 4.5);
+    assertContrast(`${themeName} #ffffff on --accent`, WHITE, accent, 4.5);
+    assertContrast(`${themeName} #ffffff on --accent-hover`, WHITE, accentHover, 4.5);
+    assertContrast(`${themeName} --danger on --card`, danger, card, 4.5);
+
+    // WCAG 2.2 SC 1.4.11 非文本边框 >= 3.0:1
+    assertContrast(`${themeName} --border on --card`, border, card, 3.0);
+    assertContrast(`${themeName} --border on --bg`, border, bg, 3.0);
+  }
+});
