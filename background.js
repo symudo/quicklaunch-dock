@@ -271,6 +271,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'QLDOCK_OPEN_SETTINGS_TAB') {
+    const allowedViews = ['list', 'form', 'settings'];
+    const targetView =
+      typeof message.view === 'string' && allowedViews.includes(message.view)
+        ? message.view
+        : 'settings';
+    const settingsUrl =
+      chrome.runtime.getURL('popup/popup.html') +
+      '?tab=1&view=' +
+      encodeURIComponent(targetView);
+    resolveOpenerTabId(sender)
+      .then((openerTabId) => createTab(settingsUrl, openerTabId))
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: (err && err.message) || '打开设置页失败' }));
+    return true;
+  }
+
   if (message.type !== 'QLDOCK_OPEN_LINK') {
     return false;
   }

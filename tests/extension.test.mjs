@@ -3639,11 +3639,12 @@ test('panel.resolveAutoFaviconUrl 与 supportsOptionalFaviconSetting：严格校
     }
   };
 
-  // supportsOptionalFaviconSetting：仅 Chromium 扩展页（manifest 含 optional_permissions: favicon 且有 chrome.permissions）返回 true
+  // supportsOptionalFaviconSetting：仅依赖 manifest 是否声明 optional_permissions: favicon，不要求直接访问 chrome.permissions
   assert.equal(supportsOptionalFaviconSetting(chromiumOptionalRuntime, mockPermsApi), true);
-  assert.equal(supportsOptionalFaviconSetting(chromiumOptionalRuntime, null), false); // Content Script 无 chrome.permissions
+  assert.equal(supportsOptionalFaviconSetting(chromiumOptionalRuntime, null), true); // Content Script 无 chrome.permissions 也应展示开关
   assert.equal(supportsOptionalFaviconSetting(firefoxRuntime, mockPermsApi), false); // Firefox 无 optional_permissions: favicon
   assert.equal(supportsOptionalFaviconSetting(chromiumNoPermRuntime, mockPermsApi), false);
+  assert.equal(supportsOptionalFaviconSetting(chromiumNoGetManifestRuntime, mockPermsApi), false);
 
   // optional_permissions 模式下：必须同时满足 enabled: true 且 granted: true 才返回 _favicon/
   assert.equal(resolveAutoFaviconUrl('https://github.com/symudo/quicklaunch-dock', protocol, chromiumOptionalRuntime), null);
@@ -3782,6 +3783,50 @@ test('background.js 可选 favicon 权限状态同步：启动检测、onAdded/o
   assert.equal(storageData[store.STORAGE_KEY_SETTINGS].autoFavicon, false);
 });
 
+test('background.js QLDOCK_OPEN_SETTINGS_TAB：打开扩展设置标签页并过滤非法 view 参数', async () => {
+  const { mockChrome, createdTabs } = createMockChrome();
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Promise,
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+
+  const resp1 = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_SETTINGS_TAB', view: 'settings' },
+      resolve,
+      { tab: { id: 88 } }
+    );
+  });
+  assert.equal(resp1.ok, true);
+  assert.equal(createdTabs.length, 1);
+  assert.equal(createdTabs[0].url, 'chrome-extension://mock-ext-id/popup/popup.html?tab=1&view=settings');
+  assert.equal(createdTabs[0].active, true);
+  assert.equal(createdTabs[0].openerTabId, 88);
+
+  const resp2 = await new Promise((resolve) => {
+    mockChrome.runtime.sendMessage(
+      { type: 'QLDOCK_OPEN_SETTINGS_TAB', view: 'evil&x=1' },
+      resolve,
+      { tab: { id: 99 } }
+    );
+  });
+  assert.equal(resp2.ok, true);
+  assert.equal(createdTabs.length, 2);
+  assert.equal(createdTabs[1].url, 'chrome-extension://mock-ext-id/popup/popup.html?tab=1&view=settings');
+  assert.equal(createdTabs[1].openerTabId, 99);
+});
+
 test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页授权、Content Script 联动渲染与回退首字徽章', async () => {
   const { PANEL_CSS } = require(path.join(ROOT, 'shared/styles.js'));
   assert.match(PANEL_CSS, /\.ql-avatar\.is-favicon\s+img\s*\{[^}]*object-fit:\s*contain[^}]*padding:/s);
@@ -3835,7 +3880,24 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
     return { ctx, doc };
   }
 
-  // 模拟 Content Script 环境（共享同一套 storage/runtime，但没有 chrome.permissions）
+  // 加载 background.js 以处理 Dock 发来的 QLDOCK_OPEN_SETTINGS_TAB 消息
+  const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+  const bgContext = vm.createContext({
+    chrome: mockChrome,
+    URL,
+    URLSearchParams,
+    encodeURIComponent,
+    Promise,
+    Error,
+    importScripts(...scripts) {
+      for (const rel of scripts) {
+        vm.runInContext(fs.readFileSync(path.join(ROOT, rel), 'utf8'), bgContext, { filename: rel });
+      }
+    }
+  });
+  vm.runInContext(bgCode, bgContext, { filename: 'background.js' });
+
+  // 模拟 Content Script 环境（共享同一套 storage/runtime，但没有 chrome.permissions 与 chrome.tabs）
   const dockChrome = {
     runtime: mockChrome.runtime,
     storage: mockChrome.storage
@@ -3864,14 +3926,26 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   assert.equal(dockCards[0].querySelector('.ql-avatar').children.length, 0);
   assert.equal(dockCards[0].querySelector('.ql-avatar').textContent, 'G');
 
-  // Content Script 设置页不展示「自动显示网页图标」开关（因无 chrome.permissions）
+  // Content Script（Dock）设置页展示「自动显示网页图标」开关；未授权时带新标签页授权提示，点击开启通过 background.js 打开设置标签页
   const dockSettingsContainer = dockDoc.createElement('div');
   const dockSettingsApi = dockCtx.QLDock.mountPanel(dockSettingsContainer, { mode: 'dock', initialView: 'settings' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(
     dockSettingsContainer.querySelectorAll('.ql-label').some((n) => n.textContent.includes('自动显示网页图标')),
-    false
+    true
   );
+  const dockEnableBtnInitial = dockSettingsContainer
+    .querySelectorAll('.ql-seg-btn')
+    .find((b) => b.textContent === '开启（自动图标）');
+  assert.ok(dockEnableBtnInitial, 'Dock 设置页应存在「开启（自动图标）」按钮');
+  assert.equal(dockEnableBtnInitial.title, '将在新标签页打开以便授权网页图标权限');
+  assert.equal(dockEnableBtnInitial.classList.contains('is-active'), false);
+  dockEnableBtnInitial.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(requestCalls, 0, 'Dock 未授权时不应调用 chrome.permissions.request，应经由 background.js 打开独立设置页');
+  assert.equal(createdTabs.length, 1);
+  assert.ok(createdTabs[0].url.endsWith('/popup/popup.html?tab=1&view=settings'));
+  assert.equal(createdTabs[0].active, true);
 
   // 2. Popup 设置页：未授权时点击「开启（自动图标）」转入独立标签页 ?tab=1&view=settings，避免浮窗失焦关闭
   const popupSettingsContainer = extDoc.createElement('div');
@@ -3886,8 +3960,8 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   popupEnableBtn.click();
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(requestCalls, 0, 'Popup 未授权时不应直接触发权限弹窗，应先打开独立标签页');
-  assert.equal(createdTabs.length, 1);
-  assert.ok(createdTabs[0].url.endsWith('/popup/popup.html?tab=1&view=settings'));
+  assert.equal(createdTabs.length, 2);
+  assert.ok(createdTabs[1].url.endsWith('/popup/popup.html?tab=1&view=settings'));
 
   // 3. 独立标签页设置页：点击开启 -> 拒绝授权时保持关闭；同意授权后写入状态并实时同步到 Content Script
   const tabSettingsContainer = extDoc.createElement('div');
@@ -3905,7 +3979,13 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(requestCalls, 2);
 
-  // Content Script 已通过 storage.onChanged 实时切换为 Favicon 渲染
+  // Content Script 列表与设置页均已通过 storage.onChanged 实时同步为已授权开启状态
+  const dockEnableBtnAfterGrant = dockSettingsContainer
+    .querySelectorAll('.ql-seg-btn')
+    .find((b) => b.textContent === '开启（自动图标）');
+  assert.equal(dockEnableBtnAfterGrant.classList.contains('is-active'), true);
+  assert.equal(dockEnableBtnAfterGrant.title, '使用浏览器本地缓存的网站图标（按需申请 favicon 权限）');
+
   dockCards = dockContainer.querySelectorAll('.ql-card');
   const ghAvatar = dockCards[0].querySelector('.ql-avatar');
   assert.equal(ghAvatar.classList.contains('is-favicon'), true);
@@ -3959,13 +4039,40 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   assert.equal(customImgAvatar.classList.contains('is-favicon'), false);
   assert.equal(customImgAvatar.children[0].src, 'https://custom.example.com/logo.png');
 
-  // 7. 关闭开关后 Content Script 实时回退首字徽章
-  tabSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '关闭（首字徽章）').click();
+  // 7. 已授权时在 Dock 设置页原地关闭与重新开启，不打开新标签页也不重新请求权限，并实时同步到 Dock 列表
+  const tabsBeforeDockToggle = createdTabs.length;
+  const requestsBeforeDockToggle = requestCalls;
+  dockSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '关闭（首字徽章）').click();
   await new Promise((r) => setTimeout(r, 40));
+  assert.equal(createdTabs.length, tabsBeforeDockToggle);
+  assert.equal(requestCalls, requestsBeforeDockToggle);
   const ghAvatarAfterOff = dockContainer.querySelectorAll('.ql-card')[0].querySelector('.ql-avatar');
   assert.equal(ghAvatarAfterOff.classList.contains('is-favicon'), false);
   assert.equal(ghAvatarAfterOff.children.length, 0);
   assert.equal(ghAvatarAfterOff.textContent, 'G');
+  assert.equal(
+    dockSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '关闭（首字徽章）').classList.contains('is-active'),
+    true
+  );
+
+  dockSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '开启（自动图标）').click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(createdTabs.length, tabsBeforeDockToggle);
+  assert.equal(requestCalls, requestsBeforeDockToggle);
+  const ghAvatarAfterReEnable = dockContainer.querySelectorAll('.ql-card')[0].querySelector('.ql-avatar');
+  assert.equal(ghAvatarAfterReEnable.classList.contains('is-favicon'), true);
+  assert.equal(
+    dockSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '开启（自动图标）').classList.contains('is-active'),
+    true
+  );
+
+  // 关闭开关后 Content Script 实时回退首字徽章
+  tabSettingsContainer.querySelectorAll('.ql-seg-btn').find((b) => b.textContent === '关闭（首字徽章）').click();
+  await new Promise((r) => setTimeout(r, 40));
+  const ghAvatarAfterTabOff = dockContainer.querySelectorAll('.ql-card')[0].querySelector('.ql-avatar');
+  assert.equal(ghAvatarAfterTabOff.classList.contains('is-favicon'), false);
+  assert.equal(ghAvatarAfterTabOff.children.length, 0);
+  assert.equal(ghAvatarAfterTabOff.textContent, 'G');
 
   // 8. 表单视图保留原有「首字徽章」选项文案
   const formContainer = extDoc.createElement('div');
@@ -3974,16 +4081,23 @@ test('panel.js 与 styles.js：设置页可选权限开关、Popup 转独立页�
   const segLabels = formContainer.querySelectorAll('.ql-seg-btn').map((b) => b.textContent);
   assert.deepEqual(segLabels, ['首字徽章', 'Emoji', '图片图标']);
 
-  // 9. Firefox 环境（无 optional_permissions: favicon）：设置页不展示开关，列表不创建 <img>
+  // 9. Firefox 环境（无 optional_permissions: favicon）：Tab 与 Dock 设置页均不展示开关，列表不创建 <img>
   mockChrome.runtime.getManifest = () => ({ permissions: ['storage'] });
   const ffSettingsContainer = extDoc.createElement('div');
   const ffSettingsApi = extCtx.QLDock.mountPanel(ffSettingsContainer, { mode: 'tab', initialView: 'settings' });
+  const ffDockSettingsContainer = dockDoc.createElement('div');
+  const ffDockSettingsApi = dockCtx.QLDock.mountPanel(ffDockSettingsContainer, { mode: 'dock', initialView: 'settings' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(
     ffSettingsContainer.querySelectorAll('.ql-label').some((n) => n.textContent.includes('自动显示网页图标')),
     false
   );
+  assert.equal(
+    ffDockSettingsContainer.querySelectorAll('.ql-label').some((n) => n.textContent.includes('自动显示网页图标')),
+    false
+  );
 
+  ffDockSettingsApi.destroy();
   ffSettingsApi.destroy();
   formApi.destroy();
   tabSettingsApi.destroy();
